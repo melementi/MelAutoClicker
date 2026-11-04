@@ -1,0 +1,113 @@
+param(
+    [string]$InstallDir,
+    [string]$ShortcutDir,
+    [switch]$Desktop
+)
+
+& {
+    param($InstallDirArg, $ShortcutDirArg, $DesktopArg)
+
+    $ErrorActionPreference = 'Stop'
+    $baseUrl = 'https://raw.githubusercontent.com/melementi/MelAutoClicker/main/'
+
+    function Test-MelRunning {
+        try {
+            $m = [System.Threading.Mutex]::OpenExisting('Local\MelAutoClicker')
+            $m.Dispose()
+            return $true
+        } catch [System.Threading.WaitHandleCannotBeOpenedException] {
+            return $false
+        }
+    }
+
+    function Resolve-MelPath([string]$Path) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    }
+
+    function New-MelLink([string]$Dir, [string]$AppDir) {
+        if (-not (Test-Path -LiteralPath $Dir)) { [void](New-Item -ItemType Directory -Path $Dir -Force) }
+        $path = Join-Path $Dir 'MelAutoClicker.lnk'
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+        $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
+        $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
+        $link.WorkingDirectory = $AppDir
+        $link.IconLocation = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0'
+        $link.WindowStyle = 7
+        $link.Save()
+        $path
+    }
+
+    function Install-MelAutoClicker {
+        if (Test-MelRunning) { throw 'MelAutoClicker is running. Close it and run the installer again.' }
+
+        $defaultInstall = Join-Path $env:LOCALAPPDATA 'Programs\MelAutoClicker'
+        $defaultShortcut = [Environment]::GetFolderPath('Programs')
+        $customInstall = [bool]$InstallDirArg
+        $customShortcut = [bool]$ShortcutDirArg
+        $installDir = Resolve-MelPath $(if ($customInstall) { $InstallDirArg } else { $defaultInstall })
+        $shortcutDir = Resolve-MelPath $(if ($customShortcut) { $ShortcutDirArg } else { $defaultShortcut })
+
+        if (Test-Path -LiteralPath $installDir) {
+            if (-not (Test-Path -LiteralPath $installDir -PathType Container)) { throw "$installDir is a file, not a folder." }
+            $hasApp = Test-Path -LiteralPath (Join-Path $installDir 'MelAutoClicker.ps1') -PathType Leaf
+            $isEmpty = -not (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1)
+            if (-not $hasApp -and -not $isEmpty) { throw "$installDir is not empty and has no MelAutoClicker.ps1. Pick an empty folder or a new one with -InstallDir." }
+        }
+
+        $localRoot = $null
+        if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MelAutoClicker.ps1'))) { $localRoot = $PSScriptRoot }
+
+        $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('MelAutoClicker-install-' + [guid]::NewGuid().ToString('N'))
+        [void](New-Item -ItemType Directory -Path $stage)
+        try {
+            $required = @('MelAutoClicker.ps1', 'README.md', 'uninstall.ps1')
+            $optional = @('LICENSE')
+            if ($localRoot) {
+                Write-Host "Source: local files in $localRoot"
+                foreach ($f in $required + $optional) {
+                    $src = Join-Path $localRoot $f
+                    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) }
+                    elseif ($f -eq 'MelAutoClicker.ps1') { throw "Missing $src" }
+                    elseif ($required -contains $f) { Write-Warning "$f not found next to the installer, skipped." }
+                }
+            } else {
+                Write-Host "Source: $baseUrl"
+                try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+                foreach ($f in $required + $optional) {
+                    try {
+                        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl$f" -OutFile (Join-Path $stage $f)
+                    } catch {
+                        if ($optional -contains $f) { Remove-Item -LiteralPath (Join-Path $stage $f) -Force -ErrorAction SilentlyContinue; continue }
+                        throw "Download of $f failed: $($_.Exception.Message)"
+                    }
+                }
+            }
+
+            if (-not (Test-Path -LiteralPath $installDir)) { [void](New-Item -ItemType Directory -Path $installDir -Force) }
+            foreach ($item in Get-ChildItem -LiteralPath $stage -File) {
+                Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $installDir $item.Name) -Force
+                Write-Host "Installed $(Join-Path $installDir $item.Name)"
+            }
+
+            Write-Host "Shortcut $(New-MelLink $shortcutDir $installDir)"
+            if ($DesktopArg) {
+                Write-Host "Shortcut $(New-MelLink ([Environment]::GetFolderPath('Desktop')) $installDir)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $hint = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $installDir 'uninstall.ps1') + '"'
+        if ($customInstall) { $hint += ' -InstallDir "' + $installDir + '"' }
+        if ($customShortcut) { $hint += ' -ShortcutDir "' + $shortcutDir + '"' }
+        Write-Host 'MelAutoClicker installed. Start it from the Start Menu.'
+        Write-Host "Uninstall: $hint"
+    }
+
+    try {
+        Install-MelAutoClicker
+    } catch {
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        if ($PSCommandPath) { exit 1 }
+        $global:LASTEXITCODE = 1
+    }
+} $InstallDir $ShortcutDir $Desktop

@@ -1,0 +1,88 @@
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\MelAutoClicker'),
+    [string]$ShortcutDir = [Environment]::GetFolderPath('Programs'),
+    [switch]$RemoveProfiles,
+    [switch]$KeepProfiles
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Test-MelRunning {
+    try {
+        $m = [System.Threading.Mutex]::OpenExisting('Local\MelAutoClicker')
+        $m.Dispose()
+        return $true
+    } catch [System.Threading.WaitHandleCannotBeOpenedException] {
+        return $false
+    }
+}
+
+function Remove-MelLink([string]$Dir, [string]$AppDir) {
+    $p = Join-Path $Dir 'MelAutoClicker.lnk'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
+    $lnkArgs = (New-Object -ComObject WScript.Shell).CreateShortcut($p).Arguments
+    $quoted = '"' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
+    if ($lnkArgs.IndexOf($quoted, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        Write-Host "Skipped $p (points to another install)"
+        return
+    }
+    Remove-Item -LiteralPath $p -Force
+    Write-Host "Removed $p"
+}
+
+try {
+    if ($RemoveProfiles -and $KeepProfiles) { throw 'Use only one of -RemoveProfiles and -KeepProfiles.' }
+    if (Test-MelRunning) { throw 'MelAutoClicker is running. Close it and run the uninstaller again.' }
+
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    $ShortcutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ShortcutDir)
+    $installExists = Test-Path -LiteralPath $InstallDir
+    if ($installExists -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'MelAutoClicker.ps1') -PathType Leaf)) {
+        throw "$InstallDir does not contain MelAutoClicker.ps1. Nothing was removed."
+    }
+    if ($installExists -and (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe'))) {
+        throw "$InstallDir was installed by the Setup program. Uninstall it from Settings > Apps > Installed apps. Nothing was removed."
+    }
+
+    Remove-MelLink $ShortcutDir $InstallDir
+    Remove-MelLink ([Environment]::GetFolderPath('Desktop')) $InstallDir
+
+    if ($installExists) {
+        $here = (Get-Location).ProviderPath.TrimEnd('\')
+        $root = $InstallDir.TrimEnd('\')
+        if ($here.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or $here.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Set-Location ([System.IO.Path]::GetTempPath())
+        }
+        foreach ($name in 'MelAutoClicker.ps1', 'README.md', 'uninstall.ps1', 'LICENSE') {
+            $f = Join-Path $InstallDir $name
+            if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force }
+        }
+        if (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1) {
+            Write-Host "Removed the app files from $InstallDir. The folder holds other files and was kept."
+        } else {
+            Remove-Item -LiteralPath $InstallDir -Force
+            Write-Host "Removed $InstallDir"
+        }
+    } else {
+        Write-Host "$InstallDir not found, skipped."
+    }
+
+    $profiles = Join-Path $env:APPDATA 'MelAutoClicker'
+    if (Test-Path -LiteralPath $profiles) {
+        $remove = $false
+        if ($RemoveProfiles) { $remove = $true }
+        elseif (-not $KeepProfiles) {
+            try { $remove = ((Read-Host "Delete saved profiles in $profiles ? (Y/N)") -match '^\s*[Yy]') } catch { $remove = $false }
+        }
+        if ($remove) {
+            Remove-Item -LiteralPath $profiles -Recurse -Force
+            Write-Host "Removed $profiles"
+        } else {
+            Write-Host "Kept $profiles"
+        }
+    }
+    Write-Host 'MelAutoClicker uninstalled.'
+} catch {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
