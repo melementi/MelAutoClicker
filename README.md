@@ -1,6 +1,6 @@
 # MelAutoClicker
 
-A small auto clicker for Windows 11. One PowerShell script, no background services.
+A small auto clicker for Windows 11. simple scripts with a simple UI. very optimized and low on resources. 
 
 ![MelAutoClicker window](docs/images/screenshot.png)
 
