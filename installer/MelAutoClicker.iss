@@ -1,5 +1,5 @@
 #define AppName "MelAutoClicker"
-#define AppVer "1.0.0"
+#define AppVer "1.1.0"
 #define ConhostArgs "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File """"{app}\MelAutoClicker.ps1"""""
 
 [Setup]
