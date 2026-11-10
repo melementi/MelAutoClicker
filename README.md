@@ -106,6 +106,8 @@ Defaults: left, single, fixed 100 ms, hold 0, start timer 3 s, no duration or cl
 
 - `-SelfTest` runs the automated checks and prints `N passed, 0 failed`.
 - `-DryRun` runs the engine once on fake input and prints the click count.
+- `build.ps1` runs the self-test, then builds the Setup program and its `.sha256` file into `dist\`. It needs Inno Setup 6.
+- Release: set the version in `installer\MelAutoClicker.iss` and in this README, then push a `vX.Y.Z` tag. GitHub Actions builds the Setup program and attaches it to the release.
 
 ## License
 
