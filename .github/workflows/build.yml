@@ -1,0 +1,58 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Self-test and build
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            ./build.ps1 -ExpectedVersion ($env:GITHUB_REF_NAME -replace '^v', '')
+          } else {
+            ./build.ps1
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: dist/MelAutoClicker-Setup-*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = (Get-Item dist/MelAutoClicker-Setup-*.exe).FullName
+          $sum = "$exe.sha256"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe $sum --clobber
+          } else {
+            $hash = (Get-Content $sum).Split(' ')[0]
+            gh release create $tag $exe $sum --title "MelAutoClicker $($tag -replace '^v', '')" --generate-notes --notes "SHA256 of the Setup program: ``$hash``"
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
