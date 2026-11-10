@@ -25,9 +25,9 @@ One line in PowerShell (no admin):
 irm https://raw.githubusercontent.com/melementi/MelAutoClicker/main/install.ps1 | iex
 ```
 
-It installs to `%LOCALAPPDATA%\Programs\MelAutoClicker` and adds a Start Menu shortcut.
+It downloads the latest release, installs to `%LOCALAPPDATA%\Programs\MelAutoClicker` and adds a Start Menu shortcut.
 
-From a clone, run `powershell -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1"`. Options: `-Desktop` (desktop shortcut), `-InstallDir`, `-ShortcutDir`. A relative path is resolved against your current PowerShell folder. The installer refuses a folder that already holds other files.
+From a clone, run `powershell -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1"`. Options: `-Desktop` (desktop shortcut), `-InstallDir`, `-ShortcutDir`. From a clone it installs the files of the clone. A copy of `install.ps1` alone downloads the latest release, or the tag given with `-Version` (example: `-Version v1.0.0`). A relative path is resolved against your current PowerShell folder. The installer refuses a folder that already holds other files.
 
 ### Option 3: Run from the folder
 
