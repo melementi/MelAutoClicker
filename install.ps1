@@ -1,14 +1,15 @@
 param(
     [string]$InstallDir,
     [string]$ShortcutDir,
-    [switch]$Desktop
+    [switch]$Desktop,
+    [string]$Version
 )
 
 & {
-    param($InstallDirArg, $ShortcutDirArg, $DesktopArg)
+    param($InstallDirArg, $ShortcutDirArg, $DesktopArg, $VersionArg)
 
     $ErrorActionPreference = 'Stop'
-    $baseUrl = 'https://raw.githubusercontent.com/melementi/MelAutoClicker/main/'
+    $repo = 'melementi/MelAutoClicker'
 
     function Test-MelRunning {
         try {
@@ -71,8 +72,18 @@ param(
                     elseif ($required -contains $f) { Write-Warning "$f not found next to the installer, skipped." }
                 }
             } else {
-                Write-Host "Source: $baseUrl"
                 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+                $tag = $VersionArg
+                if (-not $tag) {
+                    try {
+                        $tag = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases/latest").tag_name
+                    } catch {
+                        throw "Could not read the latest release: $($_.Exception.Message)"
+                    }
+                }
+                if ($tag -notmatch '^[\w.\-]+$') { throw "Bad version '$tag'." }
+                $baseUrl = "https://raw.githubusercontent.com/$repo/$tag/"
+                Write-Host "Source: $baseUrl"
                 foreach ($f in $required + $optional) {
                     try {
                         Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl$f" -OutFile (Join-Path $stage $f)
@@ -110,4 +121,4 @@ param(
         if ($PSCommandPath) { exit 1 }
         $global:LASTEXITCODE = 1
     }
-} $InstallDir $ShortcutDir $Desktop
+} $InstallDir $ShortcutDir $Desktop $Version
