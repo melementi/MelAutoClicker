@@ -76,22 +76,23 @@ Position
 - Cursor: click where the cursor is. The program never moves the mouse.
 - Fixed point: move to one recorded point, then click. F7 replaces the first point and keeps the rest of the list.
 - Sequence: click each recorded point in order, then loop. Max clicks and duration count across the whole sequence. A point's Delay (ms) column overrides the global delay for the wait after that point. Leave it empty for no override.
-- Point list buttons: Add, Remove, Clear, Up, Down. You can also edit X, Y and Delay in the grid. Add appends a 0,0 row for you to edit. Delete (profile) has no confirmation.
-- Movement: Jump (move straight to the point) or Glide (smooth move over Glide ms). Glide is 0 to 2000 ms and must be less than the shortest delay minus Hold. Glide delays the first click by the glide time.
+- Point list buttons: Add, Remove, Clear, Up, Down. You can also edit X, Y and Delay in the grid. Add appends a 0,0 row for you to edit.- Movement: Jump (move straight to the point) or Glide (smooth move over Glide ms). Glide is 0 to 2000 ms and must be less than the shortest delay minus Hold. Glide delays the first click by the glide time.
 - Jitter (px): 0 to 50. Each click lands within this many pixels of the point on each axis.
 - Stop on manual mouse move: on by default. The run stops with "mouse moved" if you move the mouse more than 10 px on either axis. Moving the mouse during the start timer does not stop it.
 - Restore cursor after each click: move the cursor back to where it was before the move. Off by default.
 
-The point list and the Fixed point and Sequence options are greyed out in Cursor mode. Fields for the unused delay mode are greyed out too. Fields with bad values turn red and Start stays disabled. Points must lie on the current desktop. All inputs are locked while a run is active. The status bar shows state, click count and elapsed time. In Sequence mode it also shows "point N/M". After a run it shows "Stopped: reason". An invalid field keeps its last valid value when you save.
+The window shows only the fields in use. Cursor mode hides the point list and the point options. Fixed delay mode hides Min and Max delay, and Random hides Delay. Glide (ms) shows only with Glide movement. The Rate line under the delay shows the result in clicks per second. Hover over a field to see its limits. A field with a bad value turns red and gets an error icon. Hover over the icon for the reason. The Start button is green when ready, grey when a value is bad, and red (Stop) during a run. In Fixed point and Sequence mode, the status bar shows the live cursor position while idle. Points must lie on the current desktop. All inputs are locked while a run is active. The status bar shows state, click count and elapsed time. In Sequence mode it also shows "point N/M". After a run it shows "Stopped: reason". An invalid field keeps its last valid value when you save.
 
 Defaults: left, single, fixed 100 ms, hold 0, start timer 3 s, no duration or click limit, Cursor mode.
 
 ## Profiles
 
 - Settings are saved as named profiles in `%APPDATA%\MelAutoClicker\profiles.json`.
-- Use the profile bar: pick a profile, then Save, Save As, Rename or Delete. The Default profile cannot be renamed or deleted.
+- Use the profile bar: pick a profile, then Save, Save As, Rename or Delete. The Default profile cannot be renamed or deleted. Delete asks for confirmation.
 - Names are 1 to 40 characters and unique, ignoring case.
 - The current profile is saved when you close the window or switch profiles.
+- The Dark mode box switches the window to dark colours. The first start follows the Windows app theme. After that, your choice is saved for all profiles.
+- The Always on top box keeps the window above other windows. It is saved for all profiles.
 - If the file is damaged, it is renamed to `profiles.json.bad`, defaults load, and a notice shows.
 
 ## Known limits

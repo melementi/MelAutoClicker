@@ -739,6 +739,18 @@ public sealed class MelHotkeyWindow : System.Windows.Forms.NativeWindow
         base.WndProc(ref m);
     }
 }
+
+public static class MelDark
+{
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    public static void SetTitleBar(IntPtr hwnd, bool dark)
+    {
+        int v = dark ? 1 : 0;
+        try { DwmSetWindowAttribute(hwnd, 20, ref v, 4); } catch (Exception) { }
+    }
+}
 '@
 
 $script:MelProfileNameMax = 40
@@ -836,7 +848,7 @@ function Find-MelProfileKey($store, $name) {
 function Read-MelProfileStore {
     param([string]$Path)
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = '' }
+    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; DarkMode = $false; DarkModeSet = $false; AlwaysOnTop = $false }
     $store.Profiles['Default'] = New-Object MelSettings
     if (-not [IO.File]::Exists($Path)) { return $store }
 
@@ -871,6 +883,10 @@ function Read-MelProfileStore {
             $key = Find-MelProfileKey $store $lp.Value.Trim()
             if ($key) { $store.LastProfile = $key }
         }
+        $dm = Get-MelProp $root 'darkMode'
+        if ($dm -and $dm.Value -is [bool]) { $store.DarkMode = $dm.Value; $store.DarkModeSet = $true }
+        $top = Get-MelProp $root 'alwaysOnTop'
+        if ($top -and $top.Value -is [bool]) { $store.AlwaysOnTop = $top.Value }
     } catch {
         $store.Profiles = [ordered]@{ Default = (New-Object MelSettings) }
         $store.LastProfile = 'Default'
@@ -891,7 +907,7 @@ function Write-MelProfileStore {
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $profiles = [ordered]@{}
     foreach ($k in $Store.Profiles.Keys) { $profiles[$k] = ConvertTo-MelProfileJson $Store.Profiles[$k] }
-    $root = [ordered]@{ version = 1; lastProfile = $Store.LastProfile; profiles = $profiles }
+    $root = [ordered]@{ version = 1; lastProfile = $Store.LastProfile; darkMode = [bool]$Store.DarkMode; alwaysOnTop = [bool]$Store.AlwaysOnTop; profiles = $profiles }
     $json = ConvertTo-Json -InputObject $root -Depth 6
 
     $dir = [IO.Path]::GetDirectoryName($Path)
@@ -1263,6 +1279,15 @@ function Invoke-SelfTest {
         Write-MelProfileStore -Path $p -Store $st
         Assert-True ((Read-MelProfileStore -Path $p).Profiles['Default'].DelayMs -eq 321 -and -not (Test-Path "$p.tmp")) 'replaced, no temp'
     }
+    Test 'dark mode flag survives a round-trip, defaults to off' {
+        $p = Join-Path (New-TempDir) 'profiles.json'
+        $st = Read-MelProfileStore -Path $p; Assert-True (-not $st.DarkMode -and -not $st.DarkModeSet -and -not $st.AlwaysOnTop) 'off by default'
+        $st.DarkMode = $true; $st.AlwaysOnTop = $true; Write-MelProfileStore -Path $p -Store $st
+        $r = Read-MelProfileStore -Path $p
+        Assert-True ($r.DarkMode -and $r.DarkModeSet -and $r.AlwaysOnTop) 'kept'
+        Set-Content $p '{"version":1,"darkMode":"yes","profiles":{}}'
+        Assert-True (-not (Read-MelProfileStore -Path $p).DarkMode) 'non-bool ignored'
+    }
     Test 'one-point and zero-point lists survive a round-trip' {
         foreach ($n in 0,1) {
             $p = Join-Path (New-TempDir) 'profiles.json'; $s = New-Object MelSettings
@@ -1315,6 +1340,12 @@ function Invoke-SelfTest {
         Assert-True ((Rename-MelProfile -Store $st -Old 'Default' -New 'X')) 'Default rename refused'
         Assert-True ((Remove-MelProfile -Store $st -Name 'Default')) 'Default delete refused'
         Assert-True ($null -eq (Remove-MelProfile -Store $st -Name 'Job') -and -not $st.Profiles.Contains('Job')) 'delete'
+    }
+    Test 'rate text' {
+        $s = New-Valid; Assert-True ((Format-Rate $s) -eq 'Rate: 10 clicks/s') (Format-Rate $s)
+        $s.DelayMs = 2500; Assert-True ((Format-Rate $s) -match '^Rate: 1 click per 2.5 s$') (Format-Rate $s)
+        $s.RandomDelay = $true; $s.MinDelayMs = 50; $s.MaxDelayMs = 100
+        Assert-True ((Format-Rate $s) -eq 'Rate: 10 to 20 clicks/s') (Format-Rate $s)
     }
     Test 'recording: Sequence appends, Fixed replaces only the first point, Cursor ignores' {
         $pts = New-Pts @(@(1,1,0),@(2,2,0),@(3,3,0))
@@ -1383,10 +1414,133 @@ $script:FormFields = @(
     @{ N = 'RestoreCursor'; G = 'Position'; L = 'Restore cursor after each click'; Check = $true; Pos = 'Point' }
 )
 
+$script:FieldTips = @{
+    Button = 'Mouse button to click.'
+    IsDouble = 'Single or double click. A double click counts as one click.'
+    HoldMs = '0 to 50 ms. Time the button stays down. Must be less than the shortest delay.'
+    RandomDelay = 'Fixed: the same delay each time. Random: a new delay between Min and Max for each click.'
+    DelayMs = '1 to 3600000 ms from one click to the next.'
+    MinDelayMs = '1 to 3600000 ms. Must not exceed Max delay.'
+    MaxDelayMs = '1 to 3600000 ms.'
+    StartTimerSec = '0 to 3600 s. Countdown before the first click.'
+    DurationSec = '0 to 86400 s. 0 means no limit. The clock starts at the first click.'
+    MaxClicks = '0 or more. 0 means no limit.'
+    PositionMode = 'Cursor: click where the cursor is. Fixed point: click the first point in the list. Sequence: click each point in order, then loop.'
+    Movement = 'Jump: move straight to the point. Glide: move smoothly over the Glide time.'
+    GlideMs = '0 to 2000 ms. Must be less than the shortest delay minus Hold.'
+    JitterPx = '0 to 50 px. Each click lands within this distance of the point on each axis.'
+    StopOnManualMove = 'Stop the run if you move the mouse more than 10 px.'
+    RestoreCursor = 'Move the cursor back to where it was after each click.'
+}
+
+function Format-Rate($s) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $one = {
+        param($ms)
+        if ($ms -lt 1000) { [string]::Format($inv, '{0:0.##} clicks/s', 1000 / $ms) } else { [string]::Format($inv, '1 click per {0:0.##} s', $ms / 1000) }
+    }
+    if ($s.RandomDelay -and $s.MinDelayMs -ne $s.MaxDelayMs) {
+        if ($s.MaxDelayMs -lt 1000) { return [string]::Format($inv, 'Rate: {0:0.##} to {1:0.##} clicks/s', 1000 / $s.MaxDelayMs, 1000 / $s.MinDelayMs) }
+        return 'Rate: ' + (& $one $s.MaxDelayMs) + ' to ' + (& $one $s.MinDelayMs)
+    }
+    'Rate: ' + (& $one $(if ($s.RandomDelay) { $s.MinDelayMs } else { $s.DelayMs }))
+}
+
+function Get-MelSystemDark {
+    try {
+        (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop) -eq 0
+    } catch {
+        $false
+    }
+}
+
 $script:HotkeyVks = @(0x70..0x87 | Where-Object { $_ -ne 0x7B })
 
 function Get-KeyName($vk) {
     'F' + ($vk - 0x6F)
+}
+
+function Get-MelTheme($dark) {
+    $rgb = { param($r, $g, $b) [System.Drawing.Color]::FromArgb($r, $g, $b) }
+    if ($dark) {
+        return @{
+            Back = (& $rgb 32 32 32); Fore = (& $rgb 230 230 230); Field = (& $rgb 48 48 52); Bad = (& $rgb 125 40 40)
+            Border = (& $rgb 95 95 100); Header = (& $rgb 58 58 62); Select = (& $rgb 0 95 165); SelectFore = [System.Drawing.Color]::White
+        }
+    }
+    @{
+        Back = [System.Drawing.Color]::Empty; Fore = [System.Drawing.Color]::Empty
+        Field = [System.Drawing.SystemColors]::Window; Bad = (& $rgb 255 200 200)
+        Border = [System.Drawing.SystemColors]::ControlDark; Header = [System.Drawing.SystemColors]::Control
+        Select = [System.Drawing.SystemColors]::Highlight; SelectFore = [System.Drawing.SystemColors]::HighlightText
+    }
+}
+
+function Set-MelTheme($root) {
+    if (-not $script:RecreateHandle) {
+        $script:RecreateHandle = [System.Windows.Forms.Control].GetMethod('RecreateHandle', [System.Reflection.BindingFlags]'NonPublic, Instance')
+    }
+    $t = $script:Theme
+    $dark = [bool]$script:Store.DarkMode
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($root)
+    while ($queue.Count -gt 0) {
+        $c = $queue.Dequeue()
+        foreach ($k in $c.Controls) { $queue.Enqueue($k) }
+        if ([object]::ReferenceEquals($c, $script:Ui.Button)) { continue }
+        if ($c -is [System.Windows.Forms.TextBox]) {
+            $c.BorderStyle = if ($dark) { 'FixedSingle' } else { 'Fixed3D' }
+            $c.BackColor = $t.Field
+            $c.ForeColor = $t.Fore
+        } elseif ($c -is [System.Windows.Forms.ComboBox]) {
+            $c.FlatStyle = if ($dark) { 'Flat' } else { 'Standard' }
+            $c.BackColor = if ($dark) { $t.Field } else { $t.Back }
+            $c.ForeColor = $t.Fore
+            # A live DropDownList combo keeps its old background until its handle is recreated.
+            if ($c.IsHandleCreated) { $script:RecreateHandle.Invoke($c, $null) }
+        } elseif ($c -is [System.Windows.Forms.Button]) {
+            $c.ForeColor = $t.Fore
+            if ($dark) {
+                $c.FlatStyle = 'Flat'
+                $c.FlatAppearance.BorderColor = $t.Border
+                $c.BackColor = $t.Field
+            } else {
+                $c.FlatStyle = 'Standard'
+                $c.BackColor = $t.Back
+                $c.UseVisualStyleBackColor = $true
+            }
+        } elseif ($c -is [System.Windows.Forms.DataGridView]) {
+            $c.BackgroundColor = $t.Field
+            $c.GridColor = $t.Border
+            $c.EnableHeadersVisualStyles = -not $dark
+            $c.DefaultCellStyle.BackColor = $t.Field
+            $c.DefaultCellStyle.ForeColor = if ($dark) { $t.Fore } else { [System.Drawing.SystemColors]::ControlText }
+            $c.DefaultCellStyle.SelectionBackColor = $t.Select
+            $c.DefaultCellStyle.SelectionForeColor = $t.SelectFore
+            $c.ColumnHeadersDefaultCellStyle.BackColor = $t.Header
+            $c.ColumnHeadersDefaultCellStyle.SelectionBackColor = $t.Header
+            $c.ColumnHeadersDefaultCellStyle.ForeColor = if ($dark) { $t.Fore } else { [System.Drawing.SystemColors]::WindowText }
+        } else {
+            $c.BackColor = $t.Back
+            $c.ForeColor = $t.Fore
+        }
+    }
+    if ($root.IsHandleCreated) { [MelDark]::SetTitleBar($root.Handle, $dark) }
+}
+
+function Set-DarkMode($on) {
+    $script:Store.DarkMode = [bool]$on
+    $script:Theme = Get-MelTheme $on
+    $script:Loading = $true
+    try {
+        Set-MelTheme $script:Ui.Form
+        $script:Ui.Status.ForeColor = $script:Theme.Fore
+        $script:Ui.Pos.ForeColor = $script:Theme.Fore
+        $script:Shown = @{}
+    } finally {
+        $script:Loading = $false
+    }
+    Update-Validation
 }
 
 function Set-StatusText($text) {
@@ -1406,6 +1560,44 @@ function Test-FieldRelevant($f) {
     }
     if (-not $f.ContainsKey('Random')) { return $true }
     $script:Ui.Fields['RandomDelay'].SelectedIndex -eq [int]$f.Random
+}
+
+function Update-Layout {
+    $ui = $script:Ui
+    $sig = '{0}|{1}|{2}' -f $ui.Fields['RandomDelay'].SelectedIndex, $ui.Fields['PositionMode'].SelectedIndex, $ui.Fields['Movement'].SelectedIndex
+    if ($sig -eq $script:LayoutSig) { return }
+    $script:LayoutSig = $sig
+    $k = $ui.Button.Height / 32.0
+    $ui.Form.SuspendLayout()
+    $colY = @{}
+    foreach ($g in $ui.Groups) {
+        if (-not $colY.ContainsKey($g.X)) { $colY[$g.X] = 78 }
+        $ry = 22
+        foreach ($r in $g.Rows) {
+            $show = Test-FieldRelevant $r.F
+            for ($i = 0; $i -lt $r.C.Count; $i++) {
+                $r.C[$i].Visible = $show
+                if ($show) { $r.C[$i].Top = [int](($ry + $r.Off[$i]) * $k) }
+            }
+            if ($show) { $ry += $r.H }
+        }
+        $g.Box.Top = [int]($colY[$g.X] * $k)
+        $g.Box.Height = [int](($ry + 10) * $k)
+        $colY[$g.X] += $ry + 16
+    }
+    $y = ($colY.Values | Measure-Object -Maximum).Maximum
+    $ui.Inputs.Height = [int]($y * $k)
+    $ui.Button.Top = [int](($y + 4) * $k)
+    $ui.Form.ClientSize = New-Object System.Drawing.Size($ui.Form.ClientSize.Width, [int](($y + 66) * $k))
+    $ui.Form.ResumeLayout()
+}
+
+function Update-PosTimer {
+    $ui = $script:Ui
+    $on = (-not $script:Running) -and $ui.Fields['PositionMode'].SelectedIndex -ne 0 -and $ui.Form.WindowState -ne 'Minimized'
+    if ($ui.PosTimer.Enabled -eq $on) { return }
+    $ui.PosTimer.Enabled = $on
+    if (-not $on) { $ui.Pos.Text = '' }
 }
 
 function Set-GridPoints($points) {
@@ -1430,7 +1622,8 @@ function Read-GridPoints([switch]$Strict) {
         $vals = @(0, 0, 0)
         foreach ($i in 0..2) {
             $cell = $row.Cells[$i]
-            $cell.Style.BackColor = [System.Drawing.SystemColors]::Window
+            $cell.Style.BackColor = [System.Drawing.Color]::Empty
+            $cell.ErrorText = ''
             $text = "$($cell.Value)".Trim()
             if ($i -eq 2 -and $text -eq '') { continue }
             $v = 0
@@ -1440,7 +1633,8 @@ function Read-GridPoints([switch]$Strict) {
             }
             $used = $Strict -or ($mode -eq 2) -or ($mode -eq 1 -and $row.Index -eq 0 -and $i -lt 2)
             if ($used) {
-                $cell.Style.BackColor = [System.Drawing.Color]::FromArgb(255, 200, 200)
+                $cell.Style.BackColor = $script:Theme.Bad
+                $cell.ErrorText = 'Enter a whole number.'
                 $script:ParseErrors += "Points: row $($row.Index + 1) $($names[$i]): enter a whole number"
             } elseif ($row.Index -lt $old.Length) {
                 $o = $old[$row.Index]
@@ -1515,15 +1709,26 @@ function Add-RecordedPoint {
     Update-Validation
 }
 
-function Set-FieldBad($name, $bad) {
-    $c = $script:Ui.Fields[$name]
-    if ($null -eq $c -or $c -isnot [System.Windows.Forms.TextBox]) { return }
-    $c.BackColor = if ($bad) { [System.Drawing.Color]::FromArgb(255, 200, 200) } else { [System.Drawing.SystemColors]::Window }
+function Set-FieldBad($name, $msg) {
+    if (-not $script:Bad.ContainsKey($name)) { $script:Bad[$name] = $msg }
+}
+
+function Sync-FieldErrors {
+    foreach ($f in $script:FormFields) {
+        $c = $script:Ui.Fields[$f.N]
+        if ($c -isnot [System.Windows.Forms.TextBox]) { continue }
+        $msg = [string]$script:Bad[$f.N]
+        if ($script:Shown[$f.N] -ceq $msg) { continue }
+        $script:Shown[$f.N] = $msg
+        $c.BackColor = if ($msg) { $script:Theme.Bad } else { $script:Theme.Field }
+        $script:Ui.Errors.SetError($c, $msg)
+    }
 }
 
 function Read-FormSettings {
     $s = $script:Current.Clone()
     $script:ParseErrors = @()
+    $script:Bad = @{}
     foreach ($f in $script:FormFields) {
         $c = $script:Ui.Fields[$f.N]
         if ($c -is [System.Windows.Forms.ComboBox]) {
@@ -1535,13 +1740,12 @@ function Read-FormSettings {
             $s.($f.N) = $c.Checked
             continue
         }
-        Set-FieldBad $f.N $false
         if (-not (Test-FieldRelevant $f)) { continue }
         $v = 0
         if ([int]::TryParse($c.Text.Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) {
             $s.($f.N) = $v
         } else {
-            Set-FieldBad $f.N $true
+            Set-FieldBad $f.N 'Enter a whole number.'
             $script:ParseErrors += "$($f.N): enter a whole number"
         }
     }
@@ -1551,23 +1755,27 @@ function Read-FormSettings {
 }
 
 function Update-Validation {
-    foreach ($f in $script:FormFields) {
-        if ($f.ContainsKey('Random') -or $f.ContainsKey('Pos')) { $script:Ui.Fields[$f.N].Enabled = Test-FieldRelevant $f }
-    }
-    $script:Ui.Grid.Enabled = $script:Ui.Fields['PositionMode'].SelectedIndex -ne 0
-    foreach ($b in $script:Ui.PointButtons) { $b.Enabled = $script:Ui.Grid.Enabled }
+    Update-Layout
     $s = Read-FormSettings
     if ($s) {
         $errs = @($s.Validate())
         foreach ($e in $errs) {
-            $name = ($e -split ':')[0]
-            Set-FieldBad $name $true
-            if ($e -match '^Points: point (\d+) delay') { $script:Ui.Grid.Rows[[int]$Matches[1] - 1].Cells[2].Style.BackColor = [System.Drawing.Color]::FromArgb(255, 200, 200) }
+            $name, $msg = $e -split ': ', 2
+            $msg = $msg.Substring(0, 1).ToUpper() + $msg.Substring(1) + '.'
+            Set-FieldBad $name $msg
+            if ($e -match '^Points: point (\d+) delay') {
+                $cell = $script:Ui.Grid.Rows[[int]$Matches[1] - 1].Cells[2]
+                $cell.Style.BackColor = $script:Theme.Bad
+                $cell.ErrorText = $msg
+            }
         }
     } else {
         $errs = @($script:ParseErrors)
     }
+    Sync-FieldErrors
     $script:Valid = $errs.Count -eq 0
+    $rate = if ($script:Valid) { Format-Rate $s } else { '' }
+    if ($script:Ui.Rate.Text -ne $rate) { $script:Ui.Rate.Text = $rate }
     if ($script:Valid) { $script:Current = $s }
     $script:Errors = $errs
     if (-not $script:Running) {
@@ -1577,11 +1785,17 @@ function Update-Validation {
         Set-StatusText $script:IdleText
     }
     Set-RunButtonText
+    Update-PosTimer
 }
 
 function Set-RunButtonText {
+    $b = $script:Ui.Button
     $text = '{0} ({1})' -f $(if ($script:Running) { 'Stop' } else { 'Start' }), (Get-KeyName $script:Current.StartStopKey)
-    if ($script:Ui.Button.Text -ne $text) { $script:Ui.Button.Text = $text }
+    if ($b.Text -ne $text) { $b.Text = $text }
+    $color = if ($script:Running) { [System.Drawing.Color]::FromArgb(196, 43, 28) }
+        elseif ($b.Enabled) { [System.Drawing.Color]::FromArgb(16, 124, 16) }
+        else { [System.Drawing.Color]::FromArgb(128, 128, 128) }
+    if ($b.BackColor -ne $color) { $b.BackColor = $color }
 }
 
 function Add-Notice($text) {
@@ -1680,8 +1894,9 @@ function Set-Running($on) {
     $script:Running = $on
     $script:Ui.Inputs.Enabled = -not $on
     $script:Ui.Timer.Enabled = $on
-    Set-RunButtonText
     $script:Ui.Button.Enabled = $on -or $script:Valid
+    Set-RunButtonText
+    Update-PosTimer
 }
 
 function Sync-Current {
@@ -1745,6 +1960,10 @@ function New-NameDialog($title, $initial) {
     $d.AcceptButton = $ok
     $d.CancelButton = $cancel
     $d.Tag = $t
+    if ($script:Store.DarkMode) {
+        Set-MelTheme $d
+        $d.Add_Shown({ [MelDark]::SetTitleBar($this.Handle, $true) })
+    }
     $d
 }
 
@@ -1819,8 +2038,15 @@ function Invoke-ProfileRename {
 }
 
 function Invoke-ProfileDelete {
-    $script:Notice = ''
     $gone = $script:ActiveProfile
+    $script:InDialog = $true
+    try {
+        $answer = [System.Windows.Forms.MessageBox]::Show($script:Ui.Form, "Delete profile '$gone'?", 'MelAutoClicker', 'YesNo', 'Question', 'Button2')
+    } finally {
+        $script:InDialog = $false
+    }
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $script:Notice = ''
     $err = Remove-MelProfile -Store $script:Store -Name $gone
     if ($err) {
         $script:Notice = $err
@@ -1861,6 +2087,7 @@ function Save-OnClose {
 
 function Stop-MelOnFatal {
     try { if ($script:Ui -and $script:Ui.Timer) { $script:Ui.Timer.Stop() } } catch {}
+    try { if ($script:Ui -and $script:Ui.PosTimer) { $script:Ui.PosTimer.Stop() } } catch {}
     try { if ($script:Engine) { $script:Engine.Stop() } } catch {}
     try { if ($script:Engine) { [void]$script:Engine.Join(200) } } catch {}
     try { if ($script:Hotkeys) { $script:Hotkeys.ReleaseAll() } } catch {}
@@ -1965,10 +2192,35 @@ function New-MelForm {
         $inputs.Controls.Add($c)
         $kx += $k[2] + 4 + 64 + 24
     }
+    $darkBox = New-Object System.Windows.Forms.CheckBox
+    $darkBox.Text = 'Dark mode'
+    $darkBox.Location = New-Object System.Drawing.Point(($kx + 8), 45)
+    $darkBox.Size = New-Object System.Drawing.Size(92, 23)
+    $darkBox.Add_CheckedChanged({ if (-not $script:Loading) { Set-DarkMode $script:Ui.Dark.Checked } })
+    $inputs.Controls.Add($darkBox)
+    $topBox = New-Object System.Windows.Forms.CheckBox
+    $topBox.Text = 'Always on top'
+    $topBox.Location = New-Object System.Drawing.Point(($kx + 104), 45)
+    $topBox.Size = New-Object System.Drawing.Size(120, 23)
+    $topBox.Add_CheckedChanged({
+        $script:Store.AlwaysOnTop = $script:Ui.Top.Checked
+        $script:Ui.Form.TopMost = $script:Ui.Top.Checked
+    })
+    $inputs.Controls.Add($topBox)
+    $tips = New-Object System.Windows.Forms.ToolTip
+    $tips.AutoPopDelay = 15000
+    $tips.SetToolTip($keyBoxes.StartStopKey, 'Starts or stops a run from any app. F1 to F24, except F12.')
+    $tips.SetToolTip($keyBoxes.RecordKey, 'Records the cursor position as a point. F1 to F24, except F12.')
+    $tips.SetToolTip($darkBox, 'Dark window colours. Saved for all profiles.')
+    $tips.SetToolTip($topBox, 'Keep this window above other windows.')
+    $errors = New-Object System.Windows.Forms.ErrorProvider
+    $errors.BlinkStyle = 'NeverBlink'
+    $errors.ContainerControl = $form
     $keyBoxes.StartStopKey.Add_SelectedIndexChanged({ if (-not $script:Loading) { Select-Hotkey 'StartStopKey' } })
     $keyBoxes.RecordKey.Add_SelectedIndexChanged({ if (-not $script:Loading) { Select-Hotkey 'RecordKey' } })
 
     $fields = @{}
+    $groups = @()
     $colY = @{ 12 = 78; 374 = 78 }
     $grid = $null
     $pointButtons = @()
@@ -1981,6 +2233,7 @@ function New-MelForm {
         $box.Location = New-Object System.Drawing.Point($x, $colY[$x])
         $box.Size = New-Object System.Drawing.Size($(if ($isPos) { 380 } else { 350 }), (26 + 28 * $rows.Count + 6 + $(if ($isPos) { 146 } else { 0 })))
         $ry = 22
+        $grows = @()
         foreach ($f in $rows) {
             $label = New-Object System.Windows.Forms.Label
             $label.Text = $f.L
@@ -1995,6 +2248,8 @@ function New-MelForm {
                 $c.Add_CheckedChanged($change)
                 $box.Controls.Add($c)
                 $fields[$f.N] = $c
+                $tips.SetToolTip($c, $script:FieldTips[$f.N])
+                $grows += @{ F = $f; C = @($c); Off = @(0); H = 28 }
                 $ry += 28
                 continue
             }
@@ -2012,7 +2267,25 @@ function New-MelForm {
             $box.Controls.Add($label)
             $box.Controls.Add($c)
             $fields[$f.N] = $c
+            $tips.SetToolTip($label, $script:FieldTips[$f.N])
+            $tips.SetToolTip($c, $script:FieldTips[$f.N])
+            if ($c -is [System.Windows.Forms.TextBox]) {
+                $errors.SetIconAlignment($c, 'MiddleLeft')
+                $errors.SetIconPadding($c, 2)
+            }
+            $grows += @{ F = $f; C = @($label, $c); Off = @(3, 0); H = 28 }
             $ry += 28
+
+            if ($f.N -eq 'MaxDelayMs') {
+                $rate = New-Object System.Windows.Forms.Label
+                $rate.AutoSize = $false
+                $rate.Location = New-Object System.Drawing.Point(12, $ry)
+                $rate.Size = New-Object System.Drawing.Size(323, 18)
+                $rate.TextAlign = 'TopRight'
+                $box.Controls.Add($rate)
+                $grows += @{ F = @{}; C = @($rate); Off = @(0); H = 22 }
+                $ry += 22
+            }
 
             if ($f.N -eq 'PositionMode') {
                 $grid = New-Object System.Windows.Forms.DataGridView
@@ -2035,6 +2308,7 @@ function New-MelForm {
                 }
                 $grid.Add_CellValueChanged($change)
                 $box.Controls.Add($grid)
+                $grows += @{ F = @{ Pos = 'Point' }; C = @($grid); Off = @(0); H = 116 }
                 $ry += 116
 
                 $bx = 12
@@ -2055,10 +2329,12 @@ function New-MelForm {
                     $pointButtons += $b
                     $bx += $d.W + 4
                 }
+                $grows += @{ F = @{ Pos = 'Point' }; C = $pointButtons; Off = @(0, 0, 0, 0, 0); H = 30 }
                 $ry += 30
             }
         }
         $inputs.Controls.Add($box)
+        $groups += @{ Box = $box; X = $x; Rows = $grows }
         $colY[$x] += $box.Height + 6
     }
     $y = [Math]::Max($colY[12], $colY[374])
@@ -2066,6 +2342,9 @@ function New-MelForm {
 
     $button = New-Object System.Windows.Forms.Button
     $button.Text = 'Start'
+    $button.FlatStyle = 'Flat'
+    $button.FlatAppearance.BorderSize = 0
+    $button.ForeColor = [System.Drawing.Color]::White
     $button.Location = New-Object System.Drawing.Point(12, ($y + 4))
     $button.Size = New-Object System.Drawing.Size(742, 32)
     $button.Add_Click({ Toggle-Run })
@@ -2077,22 +2356,34 @@ function New-MelForm {
     $status.Spring = $true
     $status.TextAlign = 'MiddleLeft'
     [void]$strip.Items.Add($status)
+    $posLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
+    [void]$strip.Items.Add($posLabel)
     $form.Controls.Add($strip)
 
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 250
     $timer.Add_Tick({ Update-Status })
+    $posTimer = New-Object System.Windows.Forms.Timer
+    $posTimer.Interval = 100
+    $posTimer.Add_Tick({
+        $p = [System.Windows.Forms.Cursor]::Position
+        $t = 'Cursor {0}, {1}' -f $p.X, $p.Y
+        if ($script:Ui.Pos.Text -ne $t) { $script:Ui.Pos.Text = $t }
+    })
 
     $form.ClientSize = New-Object System.Drawing.Size(766, ($y + 4 + 32 + 8 + 22))
     $form.ResumeLayout($false)
 
     $script:Ui = @{
         Form = $form; Inputs = $inputs; Fields = $fields; Button = $button; Status = $status; Timer = $timer; Grid = $grid; PointButtons = $pointButtons
-        Profile = $profileBox; Rename = $barButtons['Rename']; Delete = $barButtons['Delete']; Keys = $keyBoxes
+        Profile = $profileBox; Rename = $barButtons['Rename']; Delete = $barButtons['Delete']; Keys = $keyBoxes; Dark = $darkBox; Top = $topBox
+        Groups = $groups; Rate = $rate; Errors = $errors; Pos = $posLabel; PosTimer = $posTimer
     }
     $script:Running = $false
     $script:Loading = $false
     $script:InDialog = $false
+    $script:Shown = @{}
+    $script:LayoutSig = $null
     $script:Hotkeys = $null
     $script:HotkeyNote = ''
     $script:Notice = ''
@@ -2101,6 +2392,17 @@ function New-MelForm {
     $script:ActiveProfile = $script:Store.LastProfile
     Update-ProfileBar
     $script:Notice = $script:Store.Notice
+    if (-not $script:Store.DarkModeSet) { $script:Store.DarkMode = Get-MelSystemDark }
+    $script:Theme = Get-MelTheme $script:Store.DarkMode
+    if ($script:Store.DarkMode) {
+        $script:Loading = $true
+        $darkBox.Checked = $true
+        $script:Loading = $false
+        Set-MelTheme $form
+        $status.ForeColor = $script:Theme.Fore
+        $posLabel.ForeColor = $script:Theme.Fore
+    }
+    if ($script:Store.AlwaysOnTop) { $topBox.Checked = $true }
     Write-FormSettings $script:Store.Profiles[$script:ActiveProfile]
 
     $form.Add_Shown({
@@ -2116,9 +2418,12 @@ function New-MelForm {
         $script:KeyFailed['RecordKey'] = -not $hk.Bind([MelHotkeyWindow]::RecordId, $script:Current.RecordKey)
         Update-HotkeyNote
         Update-Validation
+        if ($script:Store.DarkMode) { [MelDark]::SetTitleBar($script:Ui.Form.Handle, $true) }
     })
+    $form.Add_Resize({ Update-PosTimer })
     $form.Add_FormClosing({
         $script:Ui.Timer.Stop()
+        $script:Ui.PosTimer.Stop()
         $script:Engine.Stop()
         [void]$script:Engine.Join(200)
         Save-OnClose
