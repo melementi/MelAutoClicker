@@ -10,7 +10,7 @@ Close MelAutoClicker before you install or update. Both installers refuse while 
 
 ### Option 1: Setup program
 
-1. Download `MelAutoClicker-Setup-1.0.0.exe` from the [Releases page](https://github.com/melementi/MelAutoClicker/releases).
+1. Download `MelAutoClicker-Setup-1.1.0.exe` from the [Releases page](https://github.com/melementi/MelAutoClicker/releases).
 2. Run it.
 
 The file is not code signed. Windows SmartScreen shows an "unknown publisher" warning. Click More info, then Run anyway.
