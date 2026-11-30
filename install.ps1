@@ -51,7 +51,8 @@ param(
         $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
         $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
         $link.WorkingDirectory = $AppDir
-        $link.IconLocation = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0'
+        $ico = Join-Path $AppDir 'MelAutoClicker.ico'
+        $link.IconLocation = if (Test-Path -LiteralPath $ico -PathType Leaf) { $ico + ',0' } else { (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0' }
         $link.WindowStyle = 7
         $link.Save()
         $path
@@ -84,7 +85,7 @@ param(
         [void](New-Item -ItemType Directory -Path $stage)
         try {
             $required = @('MelAutoClicker.ps1', 'README.md', 'uninstall.ps1')
-            $optional = @('LICENSE')
+            $optional = @('MelAutoClicker.ico', 'LICENSE')
             if ($localRoot) {
                 Write-Host "Source: local files in $localRoot"
                 foreach ($f in $required + $optional) {

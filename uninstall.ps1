@@ -62,7 +62,7 @@ try {
         if ($here.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or $here.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
             Set-Location ([System.IO.Path]::GetTempPath())
         }
-        foreach ($name in 'MelAutoClicker.ps1', 'README.md', 'uninstall.ps1', 'LICENSE') {
+        foreach ($name in 'MelAutoClicker.ps1', 'MelAutoClicker.ico', 'README.md', 'uninstall.ps1', 'LICENSE') {
             $f = Join-Path $InstallDir $name
             if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force }
         }

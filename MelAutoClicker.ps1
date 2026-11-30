@@ -1082,28 +1082,34 @@ public static class MelGfx
             {
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 g.Clear(System.Drawing.Color.Transparent);
-                using (System.Drawing.Drawing2D.GraphicsPath bg = RoundedRect(new System.Drawing.RectangleF(1f, 1f, 29f, 29f), 7f))
-                using (System.Drawing.SolidBrush br = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(22, 136, 72)))
+                using (System.Drawing.Drawing2D.GraphicsPath bg = RoundedRect(new System.Drawing.RectangleF(1f, 1f, 29f, 29f), 6.5f))
+                using (System.Drawing.SolidBrush br = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(35, 34, 39)))
+                using (System.Drawing.Pen rim = new System.Drawing.Pen(System.Drawing.Color.FromArgb(52, 255, 255, 255), 1f))
                 {
                     g.FillPath(br, bg);
+                    g.DrawPath(rim, bg);
                 }
-                using (System.Drawing.Pen ring = new System.Drawing.Pen(System.Drawing.Color.FromArgb(145, 255, 255, 255), 1.8f))
+                using (System.Drawing.Pen ring1 = new System.Drawing.Pen(System.Drawing.Color.FromArgb(190, 82, 214, 240), 1.4f))
+                using (System.Drawing.Pen ring2 = new System.Drawing.Pen(System.Drawing.Color.FromArgb(145, 76, 154, 235), 1.3f))
                 {
-                    g.DrawArc(ring, 5.5f, 5.5f, 12f, 12f, 130, 255);
+                    g.DrawArc(ring2, 4.5f, 4.5f, 14f, 14f, 115, 260);
+                    g.DrawArc(ring1, 7.2f, 7.2f, 8.6f, 8.6f, 115, 260);
                 }
                 System.Drawing.PointF[] ptr = new System.Drawing.PointF[]
                 {
                     new System.Drawing.PointF(11.5f, 10.5f),
-                    new System.Drawing.PointF(11.5f, 24.5f),
-                    new System.Drawing.PointF(15.6f, 20.8f),
-                    new System.Drawing.PointF(18.8f, 25.8f),
-                    new System.Drawing.PointF(21.2f, 24.4f),
-                    new System.Drawing.PointF(18.0f, 19.4f),
-                    new System.Drawing.PointF(23.2f, 19.2f)
+                    new System.Drawing.PointF(14.0f, 24.5f),
+                    new System.Drawing.PointF(17.5f, 21.0f),
+                    new System.Drawing.PointF(21.4f, 25.6f),
+                    new System.Drawing.PointF(23.8f, 23.6f),
+                    new System.Drawing.PointF(19.8f, 19.0f),
+                    new System.Drawing.PointF(24.8f, 17.5f)
                 };
-                using (System.Drawing.SolidBrush wb = new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                using (System.Drawing.Drawing2D.LinearGradientBrush gb = new System.Drawing.Drawing2D.LinearGradientBrush(
+                    new System.Drawing.PointF(11f, 10f), new System.Drawing.PointF(24f, 26f),
+                    System.Drawing.Color.FromArgb(88, 250, 228), System.Drawing.Color.FromArgb(46, 128, 255)))
                 {
-                    g.FillPolygon(wb, ptr);
+                    g.FillPolygon(gb, ptr);
                 }
             }
             IntPtr hIcon = bmp.GetHicon();
@@ -2858,7 +2864,8 @@ function New-MelShortcut {
     $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
     $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + $PSCommandPath + '"'
     $link.WorkingDirectory = $dir
-    $link.IconLocation = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0'
+    $ico = Join-Path $dir 'MelAutoClicker.ico'
+    $link.IconLocation = if (Test-Path -LiteralPath $ico -PathType Leaf) { $ico + ',0' } else { (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0' }
     $link.WindowStyle = 7
     $link.Save()
     Write-Host $path
@@ -3821,7 +3828,12 @@ function New-MelForm {
     $form.MaximizeBox = $false
     $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
     $form.AutoScaleMode = 'Dpi'
-    $script:AppIcon = [MelGfx]::CreateAppIcon()
+    $icoPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'MelAutoClicker.ico' } else { '' }
+    $script:AppIcon = if ($icoPath -and (Test-Path -LiteralPath $icoPath -PathType Leaf)) {
+        try { New-Object System.Drawing.Icon($icoPath) } catch { [MelGfx]::CreateAppIcon() }
+    } else {
+        [MelGfx]::CreateAppIcon()
+    }
     $form.Icon = $script:AppIcon
 
     $tips = New-Object System.Windows.Forms.ToolTip
@@ -4199,6 +4211,9 @@ function Add-MelUiType {
         $refs += 'System.Windows.Forms.Primitives', 'System.Drawing.Common', 'System.Drawing.Primitives',
             'System.ComponentModel.Primitives', 'System.Runtime', 'System.Threading', 'System.Threading.Thread',
             'System.Collections', 'System.Runtime.InteropServices'
+        foreach ($a in [AppDomain]::CurrentDomain.GetAssemblies()) {
+            if ($a.GetName().Name -like 'System.Private.Windows.*' -and $a.Location) { $refs += $a.Location }
+        }
     }
     if ('MelNative' -as [type]) {
         $usings = "using System;`nusing System.Diagnostics;`nusing System.Threading;`nusing System.Runtime.InteropServices;`nusing System.Collections.Generic;`n"
