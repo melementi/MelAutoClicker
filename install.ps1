@@ -18,7 +18,26 @@ param(
             return $true
         } catch [System.Threading.WaitHandleCannotBeOpenedException] {
             return $false
+        } catch [System.UnauthorizedAccessException] {
+            return $true
         }
+    }
+
+    function Get-MelLatestTag([string]$RepoName) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create("https://github.com/$RepoName/releases/latest")
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 10000
+            $req.UserAgent = 'MelAutoClicker-Installer'
+            $resp = $req.GetResponse()
+            try {
+                $loc = $resp.Headers['Location']
+            } finally {
+                $resp.Close()
+            }
+            if ($loc -match '/releases/tag/([^/?#]+)$') { return $Matches[1] }
+        } catch { }
+        (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$RepoName/releases/latest").tag_name
     }
 
     function Resolve-MelPath([string]$Path) {
@@ -50,6 +69,9 @@ param(
 
         if (Test-Path -LiteralPath $installDir) {
             if (-not (Test-Path -LiteralPath $installDir -PathType Container)) { throw "$installDir is a file, not a folder." }
+            if (Test-Path -LiteralPath (Join-Path $installDir 'unins000.exe') -PathType Leaf) {
+                throw "$installDir was installed by the Setup program. Update it with the Setup program, or uninstall it first from Settings > Apps > Installed apps."
+            }
             $hasApp = Test-Path -LiteralPath (Join-Path $installDir 'MelAutoClicker.ps1') -PathType Leaf
             $isEmpty = -not (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1)
             if (-not $hasApp -and -not $isEmpty) { throw "$installDir is not empty and has no MelAutoClicker.ps1. Pick an empty folder or a new one with -InstallDir." }
@@ -76,12 +98,12 @@ param(
                 $tag = $VersionArg
                 if (-not $tag) {
                     try {
-                        $tag = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases/latest").tag_name
+                        $tag = Get-MelLatestTag $repo
                     } catch {
                         throw "Could not read the latest release: $($_.Exception.Message)"
                     }
                 }
-                if ($tag -notmatch '^[\w.\-]+$') { throw "Bad version '$tag'." }
+                if ($tag -notmatch '^[\w.\-]+$' -or $tag -match '\.\.') { throw "Bad version '$tag'." }
                 $baseUrl = "https://raw.githubusercontent.com/$repo/$tag/"
                 Write-Host "Source: $baseUrl"
                 foreach ($f in $required + $optional) {

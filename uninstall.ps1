@@ -14,6 +14,8 @@ function Test-MelRunning {
         return $true
     } catch [System.Threading.WaitHandleCannotBeOpenedException] {
         return $false
+    } catch [System.UnauthorizedAccessException] {
+        return $true
     }
 }
 
@@ -33,6 +35,13 @@ function Remove-MelLink([string]$Dir, [string]$AppDir) {
 try {
     if ($RemoveProfiles -and $KeepProfiles) { throw 'Use only one of -RemoveProfiles and -KeepProfiles.' }
     if (Test-MelRunning) { throw 'MelAutoClicker is running. Close it and run the uninstaller again.' }
+
+    if (-not $PSBoundParameters.ContainsKey('InstallDir') -and $PSScriptRoot -and
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MelAutoClicker.ps1') -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git'))) {
+        $InstallDir = $PSScriptRoot
+    }
 
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     $ShortcutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ShortcutDir)

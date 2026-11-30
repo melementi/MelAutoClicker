@@ -90,19 +90,21 @@ public sealed class MelSettings
         if (!IsHotkey(RecordKey)) e.Add("RecordKey: must be F1 to F24 except F12");
         if (StartStopKey == RecordKey) e.Add("RecordKey: must differ from StartStopKey");
 
-        int minDelay;
+        int minDelay = 0;
+        bool delayValid = true;
         if (RandomDelay)
         {
             bool rangeOk = true;
             if (MinDelayMs < 1 || MinDelayMs > MaxDelay) { e.Add("MinDelayMs: must be 1 to 3600000"); rangeOk = false; }
             if (MaxDelayMs < 1 || MaxDelayMs > MaxDelay) { e.Add("MaxDelayMs: must be 1 to 3600000"); rangeOk = false; }
-            if (rangeOk && MinDelayMs > MaxDelayMs) e.Add("MinDelayMs: must not exceed MaxDelayMs");
-            minDelay = MinDelayMs;
+            if (rangeOk && MinDelayMs > MaxDelayMs) { e.Add("MinDelayMs: must not exceed MaxDelayMs"); rangeOk = false; }
+            delayValid = rangeOk;
+            if (rangeOk) minDelay = MinDelayMs;
         }
         else
         {
-            if (DelayMs < 1 || DelayMs > MaxDelay) e.Add("DelayMs: must be 1 to 3600000");
-            minDelay = DelayMs;
+            if (DelayMs < 1 || DelayMs > MaxDelay) { e.Add("DelayMs: must be 1 to 3600000"); delayValid = false; }
+            else minDelay = DelayMs;
         }
 
         if (PositionMode == 2 && Points != null)
@@ -112,16 +114,19 @@ public sealed class MelSettings
                 int d = Points[i].DelayMs;
                 if (d == 0) continue;
                 if (d < 1 || d > MaxDelay) e.Add("Points: point " + (i + 1) + " delay must be 1 to 3600000");
-                else if (d < minDelay) minDelay = d;
+                else if (!delayValid || d < minDelay) { minDelay = d; delayValid = true; }
             }
         }
 
-        if (HoldMs >= minDelay) e.Add("HoldMs: must be less than the shortest delay");
+        int totalHold = IsDouble ? HoldMs * 2 : HoldMs;
+        if (delayValid && HoldMs >= 0 && HoldMs <= 50 && totalHold >= minDelay)
+            e.Add(IsDouble ? "HoldMs: twice HoldMs must be less than the shortest delay for double click" : "HoldMs: must be less than the shortest delay");
 
         if (Movement == 1 && PositionMode != 0)
         {
             if (GlideMs < 0 || GlideMs > 2000) e.Add("GlideMs: must be 0 to 2000");
-            else if (GlideMs > 0 && GlideMs >= minDelay - HoldMs) e.Add("GlideMs: must be less than the shortest delay minus HoldMs");
+            else if (delayValid && GlideMs > 0 && HoldMs >= 0 && HoldMs <= 50 && GlideMs >= minDelay - totalHold)
+                e.Add("GlideMs: must be less than the shortest delay minus hold time");
         }
         return e.ToArray();
     }
@@ -155,6 +160,7 @@ public interface IInput
 {
     void BeginRun();
     void EndRun();
+    void SignalStop();
     double NowMs();
     void Wait(double ms);
     void Click(int button, bool isDouble, int holdMs);
@@ -177,8 +183,10 @@ public sealed class MelEngine
     volatile int countdown;
     volatile int pointIndex;
     long clickCount;
-    long elapsedMs;
-    bool originSet;
+    long finalElapsedMs;
+    bool finalElapsedSet;
+    long originBits;
+    volatile bool originSet;
     double origin;
     double durationEnd;
 
@@ -190,8 +198,19 @@ public sealed class MelEngine
     public bool IsRunning { get { return running; } }
     public bool ThreadAlive { get { Thread t = thread; return t != null && t.IsAlive; } }
     public long ClickCount { get { return Interlocked.Read(ref clickCount); } }
-    public long ElapsedMs { get { return Interlocked.Read(ref elapsedMs); } }
+    public long ElapsedMs
+    {
+        get
+        {
+            if (!running) return Interlocked.Read(ref finalElapsedMs);
+            if (!originSet) return 0;
+            double org = BitConverter.Int64BitsToDouble(Interlocked.Read(ref originBits));
+            double ms = input.NowMs() - org;
+            return ms > 0 ? (long)ms : 0;
+        }
+    }
     public MelState State { get { return (MelState)state; } }
+    public int StateCode { get { return state; } }
     public string StopReason { get { return stopReason; } }
     public int CountdownRemainingSec { get { return countdown; } }
     public int CurrentPointIndex { get { return pointIndex; } }
@@ -205,8 +224,10 @@ public sealed class MelEngine
             stopFlag = false;
             stopReason = "";
             Interlocked.Exchange(ref clickCount, 0);
-            Interlocked.Exchange(ref elapsedMs, 0);
-            countdown = 0;
+            Interlocked.Exchange(ref finalElapsedMs, 0);
+            finalElapsedSet = false;
+            Interlocked.Exchange(ref originBits, 0);
+            countdown = cfg.StartTimerSec;
             pointIndex = 0;
             originSet = false;
             durationEnd = double.MaxValue;
@@ -223,6 +244,7 @@ public sealed class MelEngine
     public void Stop()
     {
         stopFlag = true;
+        input.SignalStop();
     }
 
     public bool Join(int timeoutMs)
@@ -236,6 +258,7 @@ public sealed class MelEngine
         try
         {
             input.BeginRun();
+            if (stopFlag) input.SignalStop();
             stopReason = Loop();
         }
         catch (Exception ex)
@@ -244,6 +267,12 @@ public sealed class MelEngine
         }
         finally
         {
+            if (!finalElapsedSet && originSet)
+            {
+                double ms = input.NowMs() - origin;
+                Interlocked.Exchange(ref finalElapsedMs, ms > 0 ? (long)ms : 0);
+                finalElapsedSet = true;
+            }
             try
             {
                 input.EndRun();
@@ -272,8 +301,10 @@ public sealed class MelEngine
         int mode = s.PositionMode;
         int npts = s.Points == null ? 0 : s.Points.Length;
         int lead = (mode != 0 && s.Movement == 1) ? s.GlideMs : 0;
+        bool trackMove = mode != 0 && s.StopOnManualMove;
+        bool needPrePos = mode != 0 && (s.StopOnManualMove || s.RestoreCursor || lead > 0);
         int refX = 0, refY = 0, preX = 0, preY = 0;
-        if (mode != 0) input.GetPos(out refX, out refY);
+        if (trackMove) input.GetPos(out refX, out refY);
         double target = input.NowMs() + lead;
         while (true)
         {
@@ -285,14 +316,21 @@ public sealed class MelEngine
                 if (mode == 2 && pt.DelayMs > 0) delay = pt.DelayMs;
             }
             if (!WaitUntil(target - lead)) return EndReason();
+            if (originSet && target >= durationEnd)
+            {
+                if (!WaitUntil(durationEnd)) return EndReason();
+            }
 
             if (mode != 0)
             {
-                int cx, cy;
-                input.GetPos(out cx, out cy);
-                if (s.StopOnManualMove && (Math.Abs(cx - refX) > 10 || Math.Abs(cy - refY) > 10)) return "mouse moved";
-                preX = cx;
-                preY = cy;
+                if (needPrePos)
+                {
+                    int cx, cy;
+                    input.GetPos(out cx, out cy);
+                    if (trackMove && (Math.Abs(cx - refX) > 10 || Math.Abs(cy - refY) > 10)) return "mouse moved";
+                    preX = cx;
+                    preY = cy;
+                }
                 int tx = pt.X, ty = pt.Y;
                 if (s.JitterPx > 0)
                 {
@@ -303,29 +341,34 @@ public sealed class MelEngine
                 {
                     input.MoveTo(tx, ty);
                 }
-                else if (!Glide(preX, preY, tx, ty, target, lead))
+                else
                 {
-                    if (s.RestoreCursor) input.MoveTo(preX, preY);
-                    return EndReason();
+                    int g = Glide(preX, preY, tx, ty, target, lead, trackMove);
+                    if (g == 2) return "mouse moved";
+                    if (g == 1)
+                    {
+                        if (s.RestoreCursor) input.MoveTo(preX, preY);
+                        return EndReason();
+                    }
                 }
-                input.GetPos(out refX, out refY);
+                if (trackMove) input.GetPos(out refX, out refY);
             }
 
             if (!originSet)
             {
                 origin = target;
                 if (s.DurationSec > 0) durationEnd = origin + s.DurationSec * 1000.0;
+                Interlocked.Exchange(ref originBits, BitConverter.DoubleToInt64Bits(origin));
                 originSet = true;
             }
             input.Click(s.Button, s.IsDouble, s.HoldMs);
             long count = Interlocked.Increment(ref clickCount);
-            Interlocked.Exchange(ref elapsedMs, (long)(input.NowMs() - origin));
             if (mode != 0)
             {
                 if (s.RestoreCursor)
                 {
                     input.MoveTo(preX, preY);
-                    input.GetPos(out refX, out refY);
+                    if (trackMove) input.GetPos(out refX, out refY);
                 }
                 if (mode == 2) pointIndex = (pointIndex + 1) % npts;
             }
@@ -333,17 +376,24 @@ public sealed class MelEngine
 
             target += delay;
             double now = input.NowMs();
-            if (now - target > delay) target = now + lead;
+            if (now > target - lead) target = now + lead;
         }
     }
 
-    bool Glide(int px, int py, int tx, int ty, double target, int lead)
+    int Glide(int px, int py, int tx, int ty, double target, int lead, bool stopOnManualMove)
     {
         int steps = Math.Max(1, lead / 5);
         double start = target - lead;
+        int expectX = px, expectY = py;
         for (int i = 1; i <= steps; i++)
         {
-            if (!WaitUntil(start + (double)lead * i / steps)) return false;
+            if (!WaitUntil(start + (double)lead * i / steps)) return 1;
+            if (stopOnManualMove)
+            {
+                int cx, cy;
+                input.GetPos(out cx, out cy);
+                if (Math.Abs(cx - expectX) > 10 || Math.Abs(cy - expectY) > 10) return 2;
+            }
             if (i == steps)
             {
                 input.MoveTo(tx, ty);
@@ -354,8 +404,12 @@ public sealed class MelEngine
                 double e = t * t * (3 - 2 * t);
                 input.MoveTo(px + (int)Math.Round((tx - px) * e), py + (int)Math.Round((ty - py) * e));
             }
+            if (stopOnManualMove && i < steps)
+            {
+                input.GetPos(out expectX, out expectY);
+            }
         }
-        return true;
+        return 0;
     }
 
     string EndReason()
@@ -371,14 +425,17 @@ public sealed class MelEngine
             double now = input.NowMs();
             if (now >= durationEnd)
             {
-                if (originSet) Interlocked.Exchange(ref elapsedMs, (long)(durationEnd - origin));
+                if (originSet)
+                {
+                    double dur = durationEnd - origin;
+                    Interlocked.Exchange(ref finalElapsedMs, dur > 0 ? (long)dur : 0);
+                    finalElapsedSet = true;
+                }
                 return false;
             }
             if (now >= t) return true;
-            if (originSet) Interlocked.Exchange(ref elapsedMs, (long)(now - origin));
             double remaining = Math.Min(t, durationEnd) - now;
-            if (remaining > 50) input.Wait(20);
-            else input.Wait(remaining);
+            input.Wait(remaining);
         }
     }
 }
@@ -424,10 +481,20 @@ public sealed class MelNative : IInput
     static extern IntPtr CreateWaitableTimerExW(IntPtr attrs, string name, uint flags, uint access);
     [DllImport("kernel32.dll")]
     static extern bool SetWaitableTimer(IntPtr timer, ref long dueTime, int period, IntPtr routine, IntPtr arg, bool resume);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateEventW(IntPtr attrs, bool manualReset, bool initialState, string name);
+    [DllImport("kernel32.dll")]
+    static extern bool SetEvent(IntPtr handle);
     [DllImport("kernel32.dll")]
     static extern uint WaitForSingleObject(IntPtr handle, uint ms);
     [DllImport("kernel32.dll")]
+    static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint ms);
+    [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr minSize, IntPtr maxSize);
     [DllImport("winmm.dll")]
     static extern uint timeBeginPeriod(uint ms);
     [DllImport("winmm.dll")]
@@ -437,8 +504,11 @@ public sealed class MelNative : IInput
     readonly INPUT[] one = new INPUT[1];
     readonly INPUT[] two = new INPUT[2];
     readonly INPUT[] four = new INPUT[4];
+    readonly object stopGate = new object();
+    readonly IntPtr[] waitHandles = new IntPtr[2];
     static readonly int inputSize = Marshal.SizeOf(typeof(INPUT));
     IntPtr timer = IntPtr.Zero;
+    IntPtr stopEvent = IntPtr.Zero;
     bool periodActive;
 
     public static int InputSize { get { return inputSize; } }
@@ -455,15 +525,45 @@ public sealed class MelNative : IInput
         }
     }
 
+    public static void TrimWorkingSet()
+    {
+        try { SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1)); }
+        catch (Exception) { }
+    }
+
     public void BeginRun()
     {
         EndRun();
         timer = CreateWaitableTimerExW(IntPtr.Zero, null, 0x2, 0x1F0003);
         if (timer == IntPtr.Zero) periodActive = timeBeginPeriod(1) == 0;
+        IntPtr ev = CreateEventW(IntPtr.Zero, true, false, null);
+        lock (stopGate)
+        {
+            stopEvent = ev;
+        }
+        waitHandles[0] = timer;
+        waitHandles[1] = ev;
+    }
+
+    public void SignalStop()
+    {
+        lock (stopGate)
+        {
+            if (stopEvent != IntPtr.Zero) SetEvent(stopEvent);
+        }
     }
 
     public void EndRun()
     {
+        IntPtr ev;
+        lock (stopGate)
+        {
+            ev = stopEvent;
+            stopEvent = IntPtr.Zero;
+        }
+        if (ev != IntPtr.Zero) CloseHandle(ev);
+        waitHandles[0] = IntPtr.Zero;
+        waitHandles[1] = IntPtr.Zero;
         if (timer != IntPtr.Zero)
         {
             CloseHandle(timer);
@@ -484,17 +584,25 @@ public sealed class MelNative : IInput
     public void Wait(double ms)
     {
         if (ms <= 0) return;
+        IntPtr ev = waitHandles[1];
         if (timer != IntPtr.Zero)
         {
             long due = -(long)(ms * 10000.0);
             if (due == 0) due = -1;
             if (SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
             {
-                WaitForSingleObject(timer, (uint)Math.Min(ms + 1000.0, 4000000000.0));
+                uint timeout = (uint)Math.Min(ms + 1000.0, 4000000000.0);
+                if (ev != IntPtr.Zero) WaitForMultipleObjects(2, waitHandles, false, timeout);
+                else WaitForSingleObject(timer, timeout);
                 return;
             }
         }
-        Thread.Sleep((int)Math.Ceiling(ms));
+        if (ev != IntPtr.Zero)
+        {
+            WaitForSingleObject(ev, (uint)Math.Min(Math.Ceiling(ms), 4000000000.0));
+            return;
+        }
+        Thread.Sleep((int)Math.Min(Math.Ceiling(ms), (double)int.MaxValue));
     }
 
     static uint DownFlag(int button)
@@ -567,18 +675,22 @@ public sealed class MelNative : IInput
 
     public void MoveTo(int x, int y)
     {
-        SetCursorPos(x, y);
+        if (!SetCursorPos(x, y))
+            throw new InvalidOperationException("SetCursorPos was blocked or failed.");
     }
 
     public void GetPos(out int x, out int y)
     {
         POINT p;
-        GetCursorPos(out p);
+        if (!GetCursorPos(out p))
+            throw new InvalidOperationException("GetCursorPos was blocked or failed.");
         x = p.X;
         y = p.Y;
     }
 }
+'@
 
+$script:MelTestSource = @'
 public sealed class MelFakeInput : IInput
 {
     readonly bool virtualTime;
@@ -605,15 +717,56 @@ public sealed class MelFakeInput : IInput
     public MelEngine Engine;
     public bool ClampEnabled;
     public int ClampMinX, ClampMinY;
+    readonly object stopGate = new object();
+    ManualResetEvent stopEv;
     int waitCount;
+
+    public int WaitCount { get { return waitCount; } }
 
     public MelFakeInput(bool virtualTime)
     {
         this.virtualTime = virtualTime;
     }
 
-    public void BeginRun() { BeginCount++; }
-    public void EndRun() { EndCount++; }
+    public void BeginRun()
+    {
+        BeginCount++;
+        if (!virtualTime)
+        {
+            lock (stopGate)
+            {
+                if (stopEv != null) stopEv.Close();
+                stopEv = new ManualResetEvent(false);
+            }
+        }
+    }
+
+    public void SignalStop()
+    {
+        if (!virtualTime)
+        {
+            lock (stopGate)
+            {
+                if (stopEv != null) stopEv.Set();
+            }
+        }
+    }
+
+    public void EndRun()
+    {
+        EndCount++;
+        if (!virtualTime)
+        {
+            lock (stopGate)
+            {
+                if (stopEv != null)
+                {
+                    stopEv.Close();
+                    stopEv = null;
+                }
+            }
+        }
+    }
 
     public double NowMs()
     {
@@ -635,7 +788,14 @@ public sealed class MelFakeInput : IInput
             CursorY = ManualMoveToY;
         }
         if (virtualTime) clock += ms;
-        else Thread.Sleep((int)Math.Ceiling(ms));
+        else
+        {
+            int d = (int)Math.Min(Math.Ceiling(ms), (double)int.MaxValue);
+            if (d <= 0) return;
+            ManualResetEvent ev = stopEv;
+            if (ev != null) ev.WaitOne(d);
+            else Thread.Sleep(d);
+        }
     }
 
     public void Click(int button, bool isDouble, int holdMs)
@@ -648,7 +808,7 @@ public sealed class MelFakeInput : IInput
         ClickX.Add(CursorX);
         ClickY.Add(CursorY);
         HoldSeen = holdMs;
-        Wait(holdMs + ClickCostMs);
+        Wait((isDouble ? 2 : 1) * holdMs + ClickCostMs);
         if (StallAfterClick > 0 && n == StallAfterClick) Wait(StallMs);
         if (ManualMoveAtClick > 0 && n == ManualMoveAtClick)
         {
@@ -748,7 +908,1234 @@ public static class MelDark
     public static void SetTitleBar(IntPtr hwnd, bool dark)
     {
         int v = dark ? 1 : 0;
-        try { DwmSetWindowAttribute(hwnd, 20, ref v, 4); } catch (Exception) { }
+        try
+        {
+            if (DwmSetWindowAttribute(hwnd, 20, ref v, 4) != 0)
+                DwmSetWindowAttribute(hwnd, 19, ref v, 4);
+        }
+        catch (Exception) { }
+    }
+}
+
+public static class MelPalette
+{
+    public static readonly System.Drawing.Color Back = System.Drawing.Color.FromArgb(24, 25, 28);
+    public static readonly System.Drawing.Color Surface = System.Drawing.Color.FromArgb(34, 36, 40);
+    public static readonly System.Drawing.Color Border = System.Drawing.Color.FromArgb(54, 57, 65);
+    public static readonly System.Drawing.Color Fore = System.Drawing.Color.FromArgb(241, 243, 245);
+    public static readonly System.Drawing.Color Muted = System.Drawing.Color.FromArgb(154, 162, 177);
+    public static readonly System.Drawing.Color Disabled = System.Drawing.Color.FromArgb(112, 120, 134);
+    public static readonly System.Drawing.Color Field = System.Drawing.Color.FromArgb(26, 28, 32);
+    public static readonly System.Drawing.Color FieldBorder = System.Drawing.Color.FromArgb(64, 68, 78);
+    public static readonly System.Drawing.Color FieldDisabled = System.Drawing.Color.FromArgb(30, 32, 36);
+    public static readonly System.Drawing.Color Focus = System.Drawing.Color.FromArgb(76, 194, 255);
+    public static readonly System.Drawing.Color Accent = System.Drawing.Color.FromArgb(59, 130, 246);
+    public static readonly System.Drawing.Color Bad = System.Drawing.Color.FromArgb(62, 29, 33);
+    public static readonly System.Drawing.Color BadBorder = System.Drawing.Color.FromArgb(248, 113, 113);
+    public static readonly System.Drawing.Color Track = System.Drawing.Color.FromArgb(23, 24, 28);
+    public static readonly System.Drawing.Color TrackBorder = System.Drawing.Color.FromArgb(50, 53, 60);
+    public static readonly System.Drawing.Color SegActive = System.Drawing.Color.FromArgb(33, 56, 84);
+    public static readonly System.Drawing.Color SegActiveBorder = System.Drawing.Color.FromArgb(76, 154, 235);
+    public static readonly System.Drawing.Color SegActiveFore = System.Drawing.Color.FromArgb(224, 242, 254);
+    public static readonly System.Drawing.Color SegHover = System.Drawing.Color.FromArgb(40, 43, 50);
+    public static readonly System.Drawing.Color BtnFill = System.Drawing.Color.FromArgb(42, 45, 52);
+    public static readonly System.Drawing.Color BtnHover = System.Drawing.Color.FromArgb(52, 56, 64);
+    public static readonly System.Drawing.Color BtnPress = System.Drawing.Color.FromArgb(36, 38, 44);
+    public static readonly System.Drawing.Color BtnDisabled = System.Drawing.Color.FromArgb(36, 38, 45);
+    public static readonly System.Drawing.Color ToggleOnFill = System.Drawing.Color.FromArgb(33, 56, 84);
+    public static readonly System.Drawing.Color ToggleOnHover = System.Drawing.Color.FromArgb(40, 68, 102);
+    public static readonly System.Drawing.Color ToggleOnBorder = System.Drawing.Color.FromArgb(76, 154, 235);
+    public static readonly System.Drawing.Color ToggleOnFore = System.Drawing.Color.FromArgb(224, 242, 254);
+    public static readonly System.Drawing.Color StartFill = System.Drawing.Color.FromArgb(22, 163, 74);
+    public static readonly System.Drawing.Color StartHover = System.Drawing.Color.FromArgb(21, 128, 61);
+    public static readonly System.Drawing.Color StartPress = System.Drawing.Color.FromArgb(22, 101, 52);
+    public static readonly System.Drawing.Color StartDisabled = System.Drawing.Color.FromArgb(44, 47, 55);
+    public static readonly System.Drawing.Color StopFill = System.Drawing.Color.FromArgb(220, 38, 38);
+    public static readonly System.Drawing.Color StopHover = System.Drawing.Color.FromArgb(185, 28, 28);
+    public static readonly System.Drawing.Color StopPress = System.Drawing.Color.FromArgb(153, 27, 27);
+    public static readonly System.Drawing.Color Header = System.Drawing.Color.FromArgb(40, 42, 48);
+    public static readonly System.Drawing.Color Select = System.Drawing.Color.FromArgb(33, 66, 105);
+    public static readonly System.Drawing.Color SelectFore = System.Drawing.Color.White;
+    public static readonly System.Drawing.Color DotReady = System.Drawing.Color.FromArgb(34, 197, 94);
+    public static readonly System.Drawing.Color DotRun = System.Drawing.Color.FromArgb(34, 197, 94);
+    public static readonly System.Drawing.Color DotWarn = System.Drawing.Color.FromArgb(251, 191, 36);
+    public static readonly System.Drawing.Color DotErr = System.Drawing.Color.FromArgb(248, 113, 113);
+    public static readonly System.Drawing.Color DotIdle = System.Drawing.Color.FromArgb(148, 163, 184);
+
+    static readonly Dictionary<int, System.Drawing.SolidBrush> brushes = new Dictionary<int, System.Drawing.SolidBrush>();
+    static readonly Dictionary<long, System.Drawing.Pen> pens = new Dictionary<long, System.Drawing.Pen>();
+    static System.Drawing.Font fontBase;
+    static System.Drawing.Font boldFont;
+    static System.Drawing.Font smallFont;
+    static System.Drawing.Font badgeFont;
+
+    public static System.Drawing.SolidBrush Brush(System.Drawing.Color c)
+    {
+        int k = c.ToArgb();
+        System.Drawing.SolidBrush b;
+        if (!brushes.TryGetValue(k, out b))
+        {
+            b = new System.Drawing.SolidBrush(c);
+            brushes[k] = b;
+        }
+        return b;
+    }
+
+    public static System.Drawing.Pen Pen(System.Drawing.Color c, float width, bool round)
+    {
+        int w10 = (int)Math.Round(width * 10f);
+        long k = ((long)(uint)c.ToArgb() << 20) | ((long)(w10 & 0xFFFF) << 1) | (round ? 1L : 0L);
+        System.Drawing.Pen p;
+        if (!pens.TryGetValue(k, out p))
+        {
+            p = new System.Drawing.Pen(c, w10 / 10f);
+            if (round)
+            {
+                p.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                p.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                p.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+            }
+            pens[k] = p;
+        }
+        return p;
+    }
+
+    static void EnsureFonts(System.Drawing.Font f)
+    {
+        if (object.ReferenceEquals(fontBase, f) && boldFont != null) return;
+        DisposeFonts();
+        fontBase = f;
+        boldFont = new System.Drawing.Font(f, System.Drawing.FontStyle.Bold);
+        smallFont = new System.Drawing.Font(f.FontFamily, Math.Max(7.5f, f.Size - 0.5f));
+        badgeFont = new System.Drawing.Font(f.FontFamily, Math.Max(7.5f, f.Size - 1f), System.Drawing.FontStyle.Bold);
+    }
+
+    public static System.Drawing.Font BoldFont(System.Drawing.Font f) { EnsureFonts(f); return boldFont; }
+    public static System.Drawing.Font SmallFont(System.Drawing.Font f) { EnsureFonts(f); return smallFont; }
+    public static System.Drawing.Font BadgeFont(System.Drawing.Font f) { EnsureFonts(f); return badgeFont; }
+
+    static void DisposeFonts()
+    {
+        if (boldFont != null) { boldFont.Dispose(); boldFont = null; }
+        if (smallFont != null) { smallFont.Dispose(); smallFont = null; }
+        if (badgeFont != null) { badgeFont.Dispose(); badgeFont = null; }
+        fontBase = null;
+    }
+
+    public static void Dispose()
+    {
+        foreach (System.Drawing.SolidBrush b in brushes.Values) b.Dispose();
+        brushes.Clear();
+        foreach (System.Drawing.Pen p in pens.Values) p.Dispose();
+        pens.Clear();
+        DisposeFonts();
+    }
+}
+
+public sealed class MelPathCache : IDisposable
+{
+    System.Drawing.Drawing2D.GraphicsPath path;
+    float x, y, w, h, r;
+
+    public System.Drawing.Drawing2D.GraphicsPath Get(float nx, float ny, float nw, float nh, float nr)
+    {
+        if (path != null && x == nx && y == ny && w == nw && h == nh && r == nr) return path;
+        if (path != null) path.Dispose();
+        x = nx; y = ny; w = nw; h = nh; r = nr;
+        path = MelGfx.RoundedRect(new System.Drawing.RectangleF(nx, ny, nw, nh), nr);
+        return path;
+    }
+
+    public void Dispose()
+    {
+        if (path != null) { path.Dispose(); path = null; }
+    }
+}
+
+public static class MelGfx
+{
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr hIcon);
+
+    public static System.Drawing.Drawing2D.GraphicsPath RoundedRect(System.Drawing.RectangleF r, float radius)
+    {
+        System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath();
+        float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+        if (d <= 0.5f)
+        {
+            p.AddRectangle(r);
+            return p;
+        }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    public static System.Drawing.Icon CreateAppIcon()
+    {
+        using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(32, 32))
+        {
+            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(System.Drawing.Color.Transparent);
+                using (System.Drawing.Drawing2D.GraphicsPath bg = RoundedRect(new System.Drawing.RectangleF(1f, 1f, 29f, 29f), 7f))
+                using (System.Drawing.SolidBrush br = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(22, 136, 72)))
+                {
+                    g.FillPath(br, bg);
+                }
+                using (System.Drawing.Pen ring = new System.Drawing.Pen(System.Drawing.Color.FromArgb(145, 255, 255, 255), 1.8f))
+                {
+                    g.DrawArc(ring, 5.5f, 5.5f, 12f, 12f, 130, 255);
+                }
+                System.Drawing.PointF[] ptr = new System.Drawing.PointF[]
+                {
+                    new System.Drawing.PointF(11.5f, 10.5f),
+                    new System.Drawing.PointF(11.5f, 24.5f),
+                    new System.Drawing.PointF(15.6f, 20.8f),
+                    new System.Drawing.PointF(18.8f, 25.8f),
+                    new System.Drawing.PointF(21.2f, 24.4f),
+                    new System.Drawing.PointF(18.0f, 19.4f),
+                    new System.Drawing.PointF(23.2f, 19.2f)
+                };
+                using (System.Drawing.SolidBrush wb = new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                {
+                    g.FillPolygon(wb, ptr);
+                }
+            }
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                using (System.Drawing.Icon tmp = System.Drawing.Icon.FromHandle(hIcon))
+                {
+                    return (System.Drawing.Icon)tmp.Clone();
+                }
+            }
+            finally
+            {
+                DestroyIcon(hIcon);
+            }
+        }
+    }
+}
+
+public sealed class MelCardPanel : System.Windows.Forms.Panel
+{
+    readonly MelPathCache borderPath = new MelPathCache();
+    public System.Drawing.Color SurfaceColor;
+    public System.Drawing.Color BorderColor;
+    public float CornerRadius;
+
+    public MelCardPanel()
+    {
+        BackColor = MelPalette.Surface;
+        SurfaceColor = MelPalette.Surface;
+        BorderColor = MelPalette.Border;
+        CornerRadius = 8f;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) borderPath.Dispose();
+        base.Dispose(disposing);
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color outer = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(outer);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        System.Drawing.Drawing2D.GraphicsPath path = borderPath.Get(0.5f, 0.5f, Width - 1.5f, Height - 1.5f, CornerRadius * scale);
+        e.Graphics.FillPath(MelPalette.Brush(SurfaceColor), path);
+        e.Graphics.DrawPath(MelPalette.Pen(BorderColor, 1f, false), path);
+    }
+}
+
+public sealed class MelSegmented : System.Windows.Forms.Control
+{
+    readonly MelPathCache trackPath = new MelPathCache();
+    readonly MelPathCache activePath = new MelPathCache();
+    readonly MelPathCache hoverPath = new MelPathCache();
+    string[] items = new string[0];
+    int selectedIndex = 0;
+    int hoverIndex = -1;
+
+    public System.Drawing.Color TrackColor;
+    public System.Drawing.Color TrackBorderColor;
+    public System.Drawing.Color ActiveBackColor;
+    public System.Drawing.Color ActiveBorderColor;
+    public System.Drawing.Color ActiveForeColor;
+    public System.Drawing.Color InactiveForeColor;
+    public System.Drawing.Color HoverBackColor;
+    public System.Drawing.Color DisabledForeColor;
+    public float CornerRadius;
+
+    public event EventHandler SelectedIndexChanged;
+
+    public MelSegmented()
+    {
+        TrackColor = MelPalette.Track;
+        TrackBorderColor = MelPalette.TrackBorder;
+        ActiveBackColor = MelPalette.SegActive;
+        ActiveBorderColor = MelPalette.SegActiveBorder;
+        ActiveForeColor = MelPalette.SegActiveFore;
+        InactiveForeColor = MelPalette.Muted;
+        HoverBackColor = MelPalette.SegHover;
+        DisabledForeColor = MelPalette.Disabled;
+        CornerRadius = 6f;
+        TabStop = true;
+        Cursor = System.Windows.Forms.Cursors.Hand;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw |
+            System.Windows.Forms.ControlStyles.Selectable,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            trackPath.Dispose();
+            activePath.Dispose();
+            hoverPath.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    public string[] Items
+    {
+        get { return items; }
+        set
+        {
+            items = value ?? new string[0];
+            if (selectedIndex >= items.Length) selectedIndex = 0;
+            Invalidate();
+        }
+    }
+
+    public int SelectedIndex
+    {
+        get { return selectedIndex; }
+        set
+        {
+            if (value < 0 || (items.Length > 0 && value >= items.Length)) return;
+            if (selectedIndex == value) return;
+            selectedIndex = value;
+            Invalidate();
+            EventHandler h = SelectedIndexChanged;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+    }
+
+    int HitIndex(int x)
+    {
+        if (items.Length == 0 || Width <= 0) return -1;
+        int idx = (int)Math.Floor((double)x * items.Length / Width);
+        if (idx < 0) idx = 0;
+        if (idx >= items.Length) idx = items.Length - 1;
+        return idx;
+    }
+
+    protected override bool IsInputKey(System.Windows.Forms.Keys keyData)
+    {
+        if (keyData == System.Windows.Forms.Keys.Left || keyData == System.Windows.Forms.Keys.Right) return true;
+        return base.IsInputKey(keyData);
+    }
+
+    protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!Enabled || items.Length == 0) return;
+        if (e.KeyCode == System.Windows.Forms.Keys.Left && selectedIndex > 0)
+        {
+            SelectedIndex = selectedIndex - 1;
+            e.Handled = true;
+        }
+        else if (e.KeyCode == System.Windows.Forms.Keys.Right && selectedIndex < items.Length - 1)
+        {
+            SelectedIndex = selectedIndex + 1;
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnMouseMove(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!Enabled) return;
+        int idx = HitIndex(e.X);
+        if (idx != hoverIndex) { hoverIndex = idx; Invalidate(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (hoverIndex != -1) { hoverIndex = -1; Invalidate(); }
+    }
+
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (!Enabled || e.Button != System.Windows.Forms.MouseButtons.Left) return;
+        Focus();
+        int idx = HitIndex(e.X);
+        if (idx >= 0) SelectedIndex = idx;
+    }
+
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? System.Windows.Forms.Cursors.Hand : System.Windows.Forms.Cursors.Default;
+        hoverIndex = -1;
+        Invalidate();
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color outer = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(outer);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        System.Drawing.Drawing2D.GraphicsPath tp = trackPath.Get(0.5f, 0.5f, Width - 1.5f, Height - 1.5f, CornerRadius * scale);
+        e.Graphics.FillPath(MelPalette.Brush(TrackColor), tp);
+        e.Graphics.DrawPath(MelPalette.Pen(Focused && ShowFocusCues ? ActiveBorderColor : TrackBorderColor, 1f, false), tp);
+        if (items.Length == 0) return;
+
+        float pad = 2.5f * scale;
+        float innerW = Width - pad * 2f;
+        float segW = innerW / items.Length;
+        float pillR = Math.Max(3f, (CornerRadius - 1.5f) * scale);
+        float segH = Height - pad * 2f;
+        System.Windows.Forms.TextFormatFlags flags =
+            System.Windows.Forms.TextFormatFlags.HorizontalCenter |
+            System.Windows.Forms.TextFormatFlags.VerticalCenter |
+            System.Windows.Forms.TextFormatFlags.SingleLine |
+            System.Windows.Forms.TextFormatFlags.NoPrefix;
+
+        for (int i = 0; i < items.Length; i++)
+        {
+            float sx = pad + i * segW;
+            float sw = segW - (i < items.Length - 1 ? 1f : 0f);
+            bool active = i == selectedIndex;
+            if (active)
+            {
+                System.Drawing.Drawing2D.GraphicsPath pp = activePath.Get(sx, pad, sw, segH, pillR);
+                e.Graphics.FillPath(MelPalette.Brush(ActiveBackColor), pp);
+                e.Graphics.DrawPath(MelPalette.Pen(ActiveBorderColor, 1f, false), pp);
+            }
+            else if (Enabled && i == hoverIndex)
+            {
+                System.Drawing.Drawing2D.GraphicsPath pp = hoverPath.Get(sx, pad, sw, segH, pillR);
+                e.Graphics.FillPath(MelPalette.Brush(HoverBackColor), pp);
+            }
+            System.Drawing.Color fc = !Enabled ? DisabledForeColor : (active ? ActiveForeColor : InactiveForeColor);
+            System.Drawing.Rectangle tr = System.Drawing.Rectangle.Round(new System.Drawing.RectangleF(sx, pad, sw, segH));
+            System.Drawing.Font tf = active ? MelPalette.BoldFont(Font) : Font;
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, items[i], tf, tr, fc, flags);
+        }
+    }
+}
+
+public sealed class MelPillButton : System.Windows.Forms.Button
+{
+    readonly MelPathCache borderPath = new MelPathCache();
+    bool hovered;
+    bool pressed;
+
+    public float CornerRadius;
+    public System.Drawing.Color FillColor;
+    public System.Drawing.Color HoverFillColor;
+    public System.Drawing.Color PressFillColor;
+    public System.Drawing.Color DisabledFillColor;
+    public System.Drawing.Color TextColor;
+    public System.Drawing.Color DisabledTextColor;
+    public System.Drawing.Color BorderColor;
+    public bool HasBorder;
+    public bool TextAlignLeft;
+    public string SecondaryText;
+    public System.Drawing.Color SecondaryColor;
+
+    public MelPillButton()
+    {
+        CornerRadius = 6f;
+        FillColor = MelPalette.BtnFill;
+        HoverFillColor = MelPalette.BtnHover;
+        PressFillColor = MelPalette.BtnPress;
+        DisabledFillColor = MelPalette.BtnDisabled;
+        TextColor = MelPalette.Fore;
+        DisabledTextColor = MelPalette.Disabled;
+        BorderColor = MelPalette.Border;
+        HasBorder = true;
+        SecondaryText = "";
+        SecondaryColor = MelPalette.Muted;
+        Cursor = System.Windows.Forms.Cursors.Hand;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) borderPath.Dispose();
+        base.Dispose(disposing);
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; pressed = false; Invalidate(); }
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button == System.Windows.Forms.MouseButtons.Left) { pressed = true; Invalidate(); }
+    }
+    protected override void OnMouseUp(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (pressed) { pressed = false; Invalidate(); }
+    }
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? System.Windows.Forms.Cursors.Hand : System.Windows.Forms.Cursors.Default;
+        hovered = false;
+        pressed = false;
+        Invalidate();
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color outer = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(outer);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        System.Drawing.Color fill = !Enabled ? DisabledFillColor : (pressed ? PressFillColor : (hovered ? HoverFillColor : FillColor));
+        System.Drawing.Color fore = Enabled ? TextColor : DisabledTextColor;
+        System.Drawing.Drawing2D.GraphicsPath path = borderPath.Get(0.5f, 0.5f, Width - 1.5f, Height - 1.5f, CornerRadius * scale);
+        e.Graphics.FillPath(MelPalette.Brush(fill), path);
+        if (HasBorder || (Focused && ShowFocusCues))
+        {
+            bool foc = Focused && ShowFocusCues;
+            System.Drawing.Color bc = foc ? MelPalette.Focus : BorderColor;
+            e.Graphics.DrawPath(MelPalette.Pen(bc, foc ? 1.5f : 1f, false), path);
+        }
+        int pad = (int)Math.Round(10 * scale);
+        if (TextAlignLeft)
+        {
+            System.Drawing.Rectangle leftR = new System.Drawing.Rectangle(pad, 0, Width - pad * 2, Height);
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, Text, Font, leftR, fore,
+                System.Windows.Forms.TextFormatFlags.Left | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+            if (!string.IsNullOrEmpty(SecondaryText))
+            {
+                int leftW = System.Windows.Forms.TextRenderer.MeasureText(e.Graphics, Text, Font).Width + pad;
+                System.Drawing.Rectangle rightR = new System.Drawing.Rectangle(leftW, 0, Math.Max(0, Width - leftW - pad), Height);
+                System.Windows.Forms.TextRenderer.DrawText(e.Graphics, SecondaryText, MelPalette.SmallFont(Font), rightR, Enabled ? SecondaryColor : DisabledTextColor,
+                    System.Windows.Forms.TextFormatFlags.Right | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                    System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.EndEllipsis |
+                    System.Windows.Forms.TextFormatFlags.NoPrefix);
+            }
+        }
+        else
+        {
+            System.Drawing.Rectangle r = new System.Drawing.Rectangle(2, 0, Math.Max(0, Width - 4), Height);
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, Text, Font, r, fore,
+                System.Windows.Forms.TextFormatFlags.HorizontalCenter | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+        }
+    }
+}
+
+public sealed class MelFieldBox : System.Windows.Forms.Panel
+{
+    readonly MelPathCache borderPath = new MelPathCache();
+    string unit = "";
+    public readonly System.Windows.Forms.TextBox Input;
+    public bool HasError;
+    public float CornerRadius;
+    public System.Drawing.Color FillColor;
+    public System.Drawing.Color BorderColor;
+    public System.Drawing.Color FocusBorderColor;
+    public System.Drawing.Color ErrorFillColor;
+    public System.Drawing.Color ErrorBorderColor;
+    public System.Drawing.Color UnitColor;
+    public System.Drawing.Color TextColor;
+    public System.Drawing.Color DisabledFillColor;
+
+    public string Unit
+    {
+        get { return unit; }
+        set
+        {
+            value = value ?? "";
+            if (unit == value) return;
+            unit = value;
+            LayoutInner();
+            Invalidate();
+        }
+    }
+
+    public MelFieldBox()
+    {
+        BackColor = MelPalette.Surface;
+        CornerRadius = 6f;
+        FillColor = MelPalette.Field;
+        BorderColor = MelPalette.FieldBorder;
+        FocusBorderColor = MelPalette.Focus;
+        ErrorFillColor = MelPalette.Bad;
+        ErrorBorderColor = MelPalette.BadBorder;
+        UnitColor = MelPalette.Muted;
+        TextColor = MelPalette.Fore;
+        DisabledFillColor = MelPalette.FieldDisabled;
+        Cursor = System.Windows.Forms.Cursors.IBeam;
+
+        Input = new System.Windows.Forms.TextBox();
+        Input.BorderStyle = System.Windows.Forms.BorderStyle.None;
+        Input.BackColor = FillColor;
+        Input.ForeColor = TextColor;
+        Input.GotFocus += delegate { Invalidate(); };
+        Input.LostFocus += delegate { Invalidate(); };
+        Controls.Add(Input);
+
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) borderPath.Dispose();
+        base.Dispose(disposing);
+    }
+
+    public void SyncColors()
+    {
+        System.Drawing.Color bg = !Enabled ? DisabledFillColor : (HasError ? ErrorFillColor : FillColor);
+        Input.BackColor = bg;
+        Input.ForeColor = TextColor;
+        LayoutInner();
+        Invalidate();
+    }
+
+    void LayoutInner()
+    {
+        if (Width <= 0 || Height <= 0) return;
+        int padL = Math.Max(6, Height / 4);
+        int unitW = 0;
+        if (!string.IsNullOrEmpty(unit))
+        {
+            unitW = System.Windows.Forms.TextRenderer.MeasureText(unit, Font).Width + 4;
+        }
+        int errW = HasError ? (Height - 6) : 0;
+        int padR = Math.Max(6, padL) + unitW + errW;
+        int ih = Input.PreferredHeight;
+        Input.Location = new System.Drawing.Point(padL, Math.Max(2, (Height - ih) / 2));
+        Input.Width = Math.Max(16, Width - padL - padR);
+    }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutInner(); }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Input.Font = Font; LayoutInner(); }
+    protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); SyncColors(); }
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (Enabled) Input.Focus();
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color outer = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(outer);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        System.Drawing.Color bg = !Enabled ? DisabledFillColor : (HasError ? ErrorFillColor : FillColor);
+        System.Drawing.Color bc = HasError ? ErrorBorderColor : (Input.Focused ? FocusBorderColor : BorderColor);
+        float bw = (HasError || Input.Focused) ? 1.4f : 1f;
+        System.Drawing.Drawing2D.GraphicsPath path = borderPath.Get(0.5f, 0.5f, Width - 1.5f, Height - 1.5f, CornerRadius * scale);
+        e.Graphics.FillPath(MelPalette.Brush(bg), path);
+        e.Graphics.DrawPath(MelPalette.Pen(bc, bw, false), path);
+        int rightX = Width - (int)Math.Round(6 * scale);
+        if (HasError)
+        {
+            int d = (int)Math.Round(14 * scale);
+            int ex = rightX - d;
+            int ey = (Height - d) / 2;
+            e.Graphics.FillEllipse(MelPalette.Brush(ErrorBorderColor), ex, ey, d, d);
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, "!", MelPalette.BadgeFont(Font), new System.Drawing.Rectangle(ex, ey, d, d),
+                System.Drawing.Color.White,
+                System.Windows.Forms.TextFormatFlags.HorizontalCenter | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+            rightX = ex - (int)Math.Round(4 * scale);
+        }
+        if (!string.IsNullOrEmpty(unit))
+        {
+            int uw = System.Windows.Forms.TextRenderer.MeasureText(e.Graphics, unit, Font).Width;
+            System.Drawing.Rectangle ur = new System.Drawing.Rectangle(Math.Max(0, rightX - uw), 0, uw, Height);
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, unit, Font, ur, UnitColor,
+                System.Windows.Forms.TextFormatFlags.Right | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+        }
+    }
+}
+
+public sealed class MelStatusBar : System.Windows.Forms.Control
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct CURPOINT { public int X; public int Y; }
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out CURPOINT p);
+
+    public string StatusText;
+    public string RightText;
+    public System.Drawing.Color DotColor;
+    public System.Drawing.Color DividerColor;
+    public System.Drawing.Color TextColor;
+    public System.Drawing.Color RightTextColor;
+
+    int lastCurX = int.MinValue;
+    int lastCurY = int.MinValue;
+    int lastRunMode = -1;
+    int lastCountdown = -1;
+    long lastClicks = -1;
+    long lastSec = -1;
+    int lastPt = -1;
+    int trackMode;
+    int trackPoints;
+
+    public MelStatusBar()
+    {
+        BackColor = MelPalette.Surface;
+        StatusText = "Ready";
+        RightText = "";
+        DotColor = MelPalette.DotReady;
+        DividerColor = MelPalette.Border;
+        TextColor = MelPalette.Fore;
+        RightTextColor = MelPalette.Muted;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw,
+            true);
+    }
+
+    public void SetState(string text, System.Drawing.Color dot)
+    {
+        text = text ?? "";
+        if (StatusText == text && DotColor == dot) return;
+        StatusText = text;
+        DotColor = dot;
+        Invalidate();
+    }
+
+    public void SetRight(string text)
+    {
+        text = text ?? "";
+        if (RightText == text) return;
+        RightText = text;
+        Invalidate();
+    }
+
+    public void PollCursor()
+    {
+        CURPOINT p;
+        if (!GetCursorPos(out p)) return;
+        if (p.X == lastCurX && p.Y == lastCurY) return;
+        lastCurX = p.X;
+        lastCurY = p.Y;
+        SetRight("Cursor " + p.X + ", " + p.Y);
+    }
+
+    public void ClearRight()
+    {
+        lastCurX = int.MinValue;
+        lastCurY = int.MinValue;
+        SetRight("");
+    }
+
+    public void AttachPosTimer(System.Windows.Forms.Timer t)
+    {
+        t.Tick += delegate { PollCursor(); };
+    }
+
+    public void BeginRunTracking(int mode, int pointCount)
+    {
+        trackMode = mode;
+        trackPoints = pointCount;
+        lastRunMode = -1;
+        lastCountdown = -1;
+        lastClicks = -1;
+        lastSec = -1;
+        lastPt = -1;
+    }
+
+    public void UpdateRunning(bool isCountdown, int cd, long clicks, long elapsedMs, int currentPointIndex, int mode, int pointCount)
+    {
+        if (isCountdown)
+        {
+            if (lastRunMode == 0 && lastCountdown == cd) return;
+            lastRunMode = 0;
+            lastCountdown = cd;
+            SetState("Starting in " + cd + " s", MelPalette.DotWarn);
+            return;
+        }
+        long sec = elapsedMs / 1000;
+        int pt = (mode == 2 && pointCount > 0 && clicks > 0) ? ((currentPointIndex + pointCount - 1) % pointCount + 1) : 0;
+        if (lastRunMode == 1 && lastClicks == clicks && lastSec == sec && lastPt == pt) return;
+        lastRunMode = 1;
+        lastClicks = clicks;
+        lastSec = sec;
+        lastPt = pt;
+        string elapsed = string.Format("{0:00}:{1:00}:{2:00}", sec / 3600, (sec % 3600) / 60, sec % 60);
+        string text = "Running  \u00B7  " + clicks + " clicks  \u00B7  " + elapsed;
+        if (pt > 0) text += "  \u00B7  point " + pt + "/" + pointCount;
+        SetState(text, MelPalette.DotRun);
+    }
+
+    public void AttachRunTimer(System.Windows.Forms.Timer t, object engine, Action onStopped)
+    {
+        if (engine == null) return;
+        Type et = engine.GetType();
+        Func<bool> getRunning = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), engine, et.GetProperty("IsRunning").GetGetMethod());
+        Func<int> getState = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), engine, et.GetProperty("StateCode").GetGetMethod());
+        Func<int> getCountdown = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), engine, et.GetProperty("CountdownRemainingSec").GetGetMethod());
+        Func<long> getClicks = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), engine, et.GetProperty("ClickCount").GetGetMethod());
+        Func<long> getElapsed = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), engine, et.GetProperty("ElapsedMs").GetGetMethod());
+        Func<int> getPtIdx = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), engine, et.GetProperty("CurrentPointIndex").GetGetMethod());
+        t.Tick += delegate
+        {
+            if (getRunning())
+            {
+                UpdateRunning(getState() == 1, getCountdown(), getClicks(), getElapsed(), getPtIdx(), trackMode, trackPoints);
+            }
+            else if (onStopped != null)
+            {
+                onStopped();
+            }
+        };
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        e.Graphics.Clear(BackColor);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        e.Graphics.DrawLine(MelPalette.Pen(DividerColor, 1f, false), 0, 0, Width, 0);
+        int pad = (int)Math.Round(14 * scale);
+        int dot = (int)Math.Round(7.5f * scale);
+        e.Graphics.FillEllipse(MelPalette.Brush(DotColor), pad, (Height - dot) / 2f, dot, dot);
+        int rightW = 0;
+        if (!string.IsNullOrEmpty(RightText))
+        {
+            rightW = System.Windows.Forms.TextRenderer.MeasureText(e.Graphics, RightText, Font).Width + pad;
+            System.Drawing.Rectangle rr = new System.Drawing.Rectangle(Width - rightW, 1, rightW - pad, Height - 1);
+            System.Windows.Forms.TextRenderer.DrawText(e.Graphics, RightText, Font, rr, RightTextColor,
+                System.Windows.Forms.TextFormatFlags.Right | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+        }
+        int textX = pad + dot + (int)Math.Round(8 * scale);
+        int textW = Math.Max(0, Width - textX - rightW - (int)Math.Round(8 * scale));
+        System.Drawing.Rectangle lr = new System.Drawing.Rectangle(textX, 1, textW, Height - 1);
+        System.Windows.Forms.TextRenderer.DrawText(e.Graphics, StatusText, Font, lr, TextColor,
+            System.Windows.Forms.TextFormatFlags.Left | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+            System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.EndEllipsis |
+            System.Windows.Forms.TextFormatFlags.NoPrefix);
+    }
+}
+
+public sealed class MelMenuColors : System.Windows.Forms.ProfessionalColorTable
+{
+    readonly System.Drawing.Color back, border, hover;
+    public MelMenuColors(System.Drawing.Color back, System.Drawing.Color border, System.Drawing.Color hover)
+    {
+        this.back = back;
+        this.border = border;
+        this.hover = hover;
+        UseSystemColors = false;
+    }
+    public override System.Drawing.Color ToolStripDropDownBackground { get { return back; } }
+    public override System.Drawing.Color ImageMarginGradientBegin { get { return back; } }
+    public override System.Drawing.Color ImageMarginGradientMiddle { get { return back; } }
+    public override System.Drawing.Color ImageMarginGradientEnd { get { return back; } }
+    public override System.Drawing.Color MenuBorder { get { return border; } }
+    public override System.Drawing.Color MenuItemBorder { get { return hover; } }
+    public override System.Drawing.Color MenuItemSelected { get { return hover; } }
+    public override System.Drawing.Color SeparatorDark { get { return border; } }
+    public override System.Drawing.Color SeparatorLight { get { return back; } }
+}
+
+public sealed class MelCheckBox : System.Windows.Forms.CheckBox
+{
+    readonly MelPathCache boxPath = new MelPathCache();
+    readonly System.Drawing.PointF[] checkPts = new System.Drawing.PointF[3];
+    bool hovered;
+    public System.Drawing.Color BoxFillColor;
+    public System.Drawing.Color BoxBorderColor;
+    public System.Drawing.Color CheckedFillColor;
+    public System.Drawing.Color HoverBorderColor;
+    public System.Drawing.Color DisabledColor;
+
+    public MelCheckBox()
+    {
+        BackColor = MelPalette.Surface;
+        ForeColor = MelPalette.Fore;
+        BoxFillColor = MelPalette.Field;
+        BoxBorderColor = MelPalette.FieldBorder;
+        CheckedFillColor = MelPalette.Accent;
+        HoverBorderColor = MelPalette.Focus;
+        DisabledColor = MelPalette.Disabled;
+        Cursor = System.Windows.Forms.Cursors.Hand;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) boxPath.Dispose();
+        base.Dispose(disposing);
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? System.Windows.Forms.Cursors.Hand : System.Windows.Forms.Cursors.Default;
+        hovered = false;
+        Invalidate();
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color bg = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(bg);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        float sz = 15f * scale;
+        float by = (Height - sz) / 2f;
+        System.Drawing.Drawing2D.GraphicsPath p = boxPath.Get(0.5f, by, sz, sz, 3.5f * scale);
+        if (Checked)
+        {
+            System.Drawing.Color cf = Enabled ? CheckedFillColor : DisabledColor;
+            e.Graphics.FillPath(MelPalette.Brush(cf), p);
+            checkPts[0] = new System.Drawing.PointF(0.5f + sz * 0.24f, by + sz * 0.52f);
+            checkPts[1] = new System.Drawing.PointF(0.5f + sz * 0.43f, by + sz * 0.72f);
+            checkPts[2] = new System.Drawing.PointF(0.5f + sz * 0.77f, by + sz * 0.30f);
+            e.Graphics.DrawLines(MelPalette.Pen(System.Drawing.Color.White, 1.8f * scale, true), checkPts);
+        }
+        else
+        {
+            e.Graphics.FillPath(MelPalette.Brush(BoxFillColor), p);
+            System.Drawing.Color bc = (hovered && Enabled) || (Focused && ShowFocusCues) ? HoverBorderColor : BoxBorderColor;
+            e.Graphics.DrawPath(MelPalette.Pen(bc, 1.1f, false), p);
+        }
+        int tx = (int)Math.Round(sz + 7f * scale);
+        System.Drawing.Rectangle tr = new System.Drawing.Rectangle(tx, 0, Math.Max(0, Width - tx), Height);
+        System.Windows.Forms.TextRenderer.DrawText(e.Graphics, Text, Font, tr, Enabled ? ForeColor : DisabledColor,
+            System.Windows.Forms.TextFormatFlags.Left | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+            System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.NoPrefix);
+    }
+}
+
+public sealed class MelSelect : System.Windows.Forms.Control
+{
+    readonly MelPathCache borderPath = new MelPathCache();
+    readonly System.Drawing.PointF[] chevPts = new System.Drawing.PointF[3];
+    public readonly List<string> Items = new List<string>();
+    int selectedIndex = -1;
+    bool hovered;
+    float dpiScale = 1f;
+    DateTime lastClose = DateTime.MinValue;
+
+    public float CornerRadius;
+    public System.Drawing.Color FillColor;
+    public System.Drawing.Color HoverFillColor;
+    public System.Drawing.Color BorderColor;
+    public System.Drawing.Color FocusBorderColor;
+    public System.Drawing.Color TextColor;
+    public System.Drawing.Color ChevronColor;
+    public System.Drawing.Color DisabledFillColor;
+    public System.Drawing.Color DisabledTextColor;
+    public System.Drawing.Color PopupBackColor;
+    public System.Drawing.Color PopupHoverColor;
+    public System.Drawing.Color PopupSelectColor;
+    public System.Drawing.Color PopupSelectForeColor;
+
+    public event EventHandler SelectedIndexChanged;
+
+    public MelSelect()
+    {
+        CornerRadius = 6f;
+        FillColor = MelPalette.Field;
+        HoverFillColor = MelPalette.BtnHover;
+        BorderColor = MelPalette.FieldBorder;
+        FocusBorderColor = MelPalette.Focus;
+        TextColor = MelPalette.Fore;
+        ChevronColor = MelPalette.Muted;
+        DisabledFillColor = MelPalette.FieldDisabled;
+        DisabledTextColor = MelPalette.Disabled;
+        PopupBackColor = MelPalette.Surface;
+        PopupHoverColor = MelPalette.BtnHover;
+        PopupSelectColor = MelPalette.Select;
+        PopupSelectForeColor = MelPalette.SelectFore;
+        TabStop = true;
+        Cursor = System.Windows.Forms.Cursors.Hand;
+        SetStyle(
+            System.Windows.Forms.ControlStyles.UserPaint |
+            System.Windows.Forms.ControlStyles.AllPaintingInWmPaint |
+            System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer |
+            System.Windows.Forms.ControlStyles.ResizeRedraw |
+            System.Windows.Forms.ControlStyles.Selectable,
+            true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) borderPath.Dispose();
+        base.Dispose(disposing);
+    }
+
+    public int SelectedIndex
+    {
+        get { return selectedIndex; }
+        set
+        {
+            if (value < -1 || value >= Items.Count) return;
+            if (selectedIndex == value) return;
+            selectedIndex = value;
+            Invalidate();
+            EventHandler h = SelectedIndexChanged;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+    }
+
+    public string SelectedItem
+    {
+        get { return (selectedIndex >= 0 && selectedIndex < Items.Count) ? Items[selectedIndex] : null; }
+    }
+
+    public int FindStringExact(string s)
+    {
+        for (int i = 0; i < Items.Count; i++)
+        {
+            if (string.Equals(Items[i], s, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        return -1;
+    }
+
+    void OpenPopup()
+    {
+        if (!Enabled || Items.Count == 0) return;
+        if ((DateTime.UtcNow - lastClose).TotalMilliseconds < 180) return;
+        float scale = dpiScale > 0f ? dpiScale : 1f;
+        int rowH = (int)Math.Round(24 * scale);
+        int visible = Math.Min(Items.Count, 8);
+        int listH = visible * rowH + 2;
+
+        System.Windows.Forms.ListBox lb = new System.Windows.Forms.ListBox();
+        lb.BorderStyle = System.Windows.Forms.BorderStyle.None;
+        lb.Font = Font;
+        lb.BackColor = PopupBackColor;
+        lb.ForeColor = TextColor;
+        lb.DrawMode = System.Windows.Forms.DrawMode.OwnerDrawFixed;
+        lb.ItemHeight = rowH;
+        lb.IntegralHeight = false;
+        lb.Size = new System.Drawing.Size(Math.Max(Width - 2, (int)Math.Round(80 * scale)), listH);
+        foreach (string it in Items) lb.Items.Add(it);
+        if (selectedIndex >= 0 && selectedIndex < lb.Items.Count) lb.SelectedIndex = selectedIndex;
+
+        int hoverRow = -1;
+        MelSelect self = this;
+        lb.DrawItem += delegate(object sender, System.Windows.Forms.DrawItemEventArgs de)
+        {
+            if (de.Index < 0 || de.Index >= lb.Items.Count) return;
+            bool sel = de.Index == self.selectedIndex;
+            bool hov = de.Index == hoverRow;
+            System.Drawing.Color bg = sel ? self.PopupSelectColor : (hov ? self.PopupHoverColor : self.PopupBackColor);
+            System.Drawing.Color fg = sel ? self.PopupSelectForeColor : self.TextColor;
+            de.Graphics.FillRectangle(MelPalette.Brush(bg), de.Bounds);
+            int p = (int)Math.Round(8 * scale);
+            System.Drawing.Rectangle tr = new System.Drawing.Rectangle(de.Bounds.X + p, de.Bounds.Y, Math.Max(0, de.Bounds.Width - p * 2), de.Bounds.Height);
+            System.Windows.Forms.TextRenderer.DrawText(de.Graphics, lb.Items[de.Index].ToString(), lb.Font, tr, fg,
+                System.Windows.Forms.TextFormatFlags.Left | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+                System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.EndEllipsis |
+                System.Windows.Forms.TextFormatFlags.NoPrefix);
+        };
+        lb.MouseMove += delegate(object sender, System.Windows.Forms.MouseEventArgs me)
+        {
+            int idx = lb.IndexFromPoint(me.Location);
+            if (idx != hoverRow)
+            {
+                int prev = hoverRow;
+                hoverRow = idx;
+                if (prev >= 0 && prev < lb.Items.Count) lb.Invalidate(lb.GetItemRectangle(prev));
+                if (idx >= 0 && idx < lb.Items.Count) lb.Invalidate(lb.GetItemRectangle(idx));
+            }
+        };
+        lb.MouseLeave += delegate
+        {
+            if (hoverRow != -1)
+            {
+                int prev = hoverRow;
+                hoverRow = -1;
+                if (prev >= 0 && prev < lb.Items.Count) lb.Invalidate(lb.GetItemRectangle(prev));
+            }
+        };
+
+        System.Windows.Forms.ToolStripDropDown dd = new System.Windows.Forms.ToolStripDropDown();
+        dd.Padding = new System.Windows.Forms.Padding(1);
+        dd.BackColor = BorderColor;
+        dd.DropShadowEnabled = true;
+        System.Windows.Forms.ToolStripControlHost host = new System.Windows.Forms.ToolStripControlHost(lb);
+        host.Margin = System.Windows.Forms.Padding.Empty;
+        host.Padding = System.Windows.Forms.Padding.Empty;
+        host.AutoSize = false;
+        host.Size = lb.Size;
+        dd.Items.Add(host);
+
+        lb.MouseUp += delegate(object sender, System.Windows.Forms.MouseEventArgs me)
+        {
+            int idx = lb.IndexFromPoint(me.Location);
+            if (idx >= 0 && idx < self.Items.Count)
+            {
+                dd.Close();
+                self.SelectedIndex = idx;
+            }
+        };
+        lb.KeyDown += delegate(object sender, System.Windows.Forms.KeyEventArgs ke)
+        {
+            if (ke.KeyCode == System.Windows.Forms.Keys.Enter && lb.SelectedIndex >= 0)
+            {
+                int idx = lb.SelectedIndex;
+                dd.Close();
+                self.SelectedIndex = idx;
+                ke.Handled = true;
+            }
+            else if (ke.KeyCode == System.Windows.Forms.Keys.Escape)
+            {
+                dd.Close();
+                ke.Handled = true;
+            }
+        };
+        dd.Closed += delegate
+        {
+            self.lastClose = DateTime.UtcNow;
+            if (!self.IsDisposed && self.IsHandleCreated)
+            {
+                self.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate
+                {
+                    host.Dispose();
+                    lb.Dispose();
+                    dd.Dispose();
+                });
+            }
+            else
+            {
+                host.Dispose();
+                lb.Dispose();
+                dd.Dispose();
+            }
+        };
+        dd.Show(this, 0, Height + 2);
+        lb.Focus();
+    }
+
+    protected override bool IsInputKey(System.Windows.Forms.Keys keyData)
+    {
+        if (keyData == System.Windows.Forms.Keys.Up || keyData == System.Windows.Forms.Keys.Down) return true;
+        return base.IsInputKey(keyData);
+    }
+
+    protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!Enabled || Items.Count == 0) return;
+        if (e.KeyCode == System.Windows.Forms.Keys.Up && selectedIndex > 0)
+        {
+            SelectedIndex = selectedIndex - 1;
+            e.Handled = true;
+        }
+        else if (e.KeyCode == System.Windows.Forms.Keys.Down && selectedIndex < Items.Count - 1)
+        {
+            SelectedIndex = selectedIndex + 1;
+            e.Handled = true;
+        }
+        else if (e.KeyCode == System.Windows.Forms.Keys.Space || e.KeyCode == System.Windows.Forms.Keys.Enter)
+        {
+            OpenPopup();
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? System.Windows.Forms.Cursors.Hand : System.Windows.Forms.Cursors.Default;
+        hovered = false;
+        Invalidate();
+    }
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != System.Windows.Forms.MouseButtons.Left) return;
+        Focus();
+        OpenPopup();
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        System.Drawing.Color outer = Parent != null ? Parent.BackColor : BackColor;
+        e.Graphics.Clear(outer);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float scale = e.Graphics.DpiX / 96f;
+        dpiScale = scale;
+        System.Drawing.Color bg = !Enabled ? DisabledFillColor : (hovered ? HoverFillColor : FillColor);
+        System.Drawing.Color bc = (Focused && ShowFocusCues) ? FocusBorderColor : BorderColor;
+        System.Drawing.Drawing2D.GraphicsPath path = borderPath.Get(0.5f, 0.5f, Width - 1.5f, Height - 1.5f, CornerRadius * scale);
+        e.Graphics.FillPath(MelPalette.Brush(bg), path);
+        e.Graphics.DrawPath(MelPalette.Pen(bc, (Focused && ShowFocusCues) ? 1.4f : 1f, false), path);
+        int padL = (int)Math.Round(9 * scale);
+        int chevSpace = (int)Math.Round(22 * scale);
+        string text = SelectedItem ?? "";
+        System.Drawing.Rectangle tr = new System.Drawing.Rectangle(padL, 0, Math.Max(0, Width - padL - chevSpace), Height);
+        System.Windows.Forms.TextRenderer.DrawText(e.Graphics, text, Font, tr, Enabled ? TextColor : DisabledTextColor,
+            System.Windows.Forms.TextFormatFlags.Left | System.Windows.Forms.TextFormatFlags.VerticalCenter |
+            System.Windows.Forms.TextFormatFlags.SingleLine | System.Windows.Forms.TextFormatFlags.EndEllipsis |
+            System.Windows.Forms.TextFormatFlags.NoPrefix);
+        float cx = Width - 12f * scale;
+        float cy = Height / 2f;
+        float cw = 3.5f * scale;
+        float ch = 2f * scale;
+        chevPts[0] = new System.Drawing.PointF(cx - cw, cy - ch);
+        chevPts[1] = new System.Drawing.PointF(cx, cy + ch);
+        chevPts[2] = new System.Drawing.PointF(cx + cw, cy - ch);
+        e.Graphics.DrawLines(MelPalette.Pen(Enabled ? ChevronColor : DisabledTextColor, 1.4f * scale, true), chevPts);
     }
 }
 '@
@@ -848,7 +2235,7 @@ function Find-MelProfileKey($store, $name) {
 function Read-MelProfileStore {
     param([string]$Path)
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; DarkMode = $false; DarkModeSet = $false; AlwaysOnTop = $false }
+    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; AlwaysOnTop = $false }
     $store.Profiles['Default'] = New-Object MelSettings
     if (-not [IO.File]::Exists($Path)) { return $store }
 
@@ -883,8 +2270,6 @@ function Read-MelProfileStore {
             $key = Find-MelProfileKey $store $lp.Value.Trim()
             if ($key) { $store.LastProfile = $key }
         }
-        $dm = Get-MelProp $root 'darkMode'
-        if ($dm -and $dm.Value -is [bool]) { $store.DarkMode = $dm.Value; $store.DarkModeSet = $true }
         $top = Get-MelProp $root 'alwaysOnTop'
         if ($top -and $top.Value -is [bool]) { $store.AlwaysOnTop = $top.Value }
     } catch {
@@ -907,7 +2292,7 @@ function Write-MelProfileStore {
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $profiles = [ordered]@{}
     foreach ($k in $Store.Profiles.Keys) { $profiles[$k] = ConvertTo-MelProfileJson $Store.Profiles[$k] }
-    $root = [ordered]@{ version = 1; lastProfile = $Store.LastProfile; darkMode = [bool]$Store.DarkMode; alwaysOnTop = [bool]$Store.AlwaysOnTop; profiles = $profiles }
+    $root = [ordered]@{ version = 1; lastProfile = $Store.LastProfile; alwaysOnTop = [bool]$Store.AlwaysOnTop; profiles = $profiles }
     $json = ConvertTo-Json -InputObject $root -Depth 6
 
     $dir = [IO.Path]::GetDirectoryName($Path)
@@ -1279,14 +2664,14 @@ function Invoke-SelfTest {
         Write-MelProfileStore -Path $p -Store $st
         Assert-True ((Read-MelProfileStore -Path $p).Profiles['Default'].DelayMs -eq 321 -and -not (Test-Path "$p.tmp")) 'replaced, no temp'
     }
-    Test 'dark mode flag survives a round-trip, defaults to off' {
+    Test 'always on top flag survives a round-trip, defaults to off' {
         $p = Join-Path (New-TempDir) 'profiles.json'
-        $st = Read-MelProfileStore -Path $p; Assert-True (-not $st.DarkMode -and -not $st.DarkModeSet -and -not $st.AlwaysOnTop) 'off by default'
-        $st.DarkMode = $true; $st.AlwaysOnTop = $true; Write-MelProfileStore -Path $p -Store $st
+        $st = Read-MelProfileStore -Path $p; Assert-True (-not $st.AlwaysOnTop) 'off by default'
+        $st.AlwaysOnTop = $true; Write-MelProfileStore -Path $p -Store $st
         $r = Read-MelProfileStore -Path $p
-        Assert-True ($r.DarkMode -and $r.DarkModeSet -and $r.AlwaysOnTop) 'kept'
-        Set-Content $p '{"version":1,"darkMode":"yes","profiles":{}}'
-        Assert-True (-not (Read-MelProfileStore -Path $p).DarkMode) 'non-bool ignored'
+        Assert-True ($r.AlwaysOnTop) 'kept'
+        Set-Content $p '{"version":1,"alwaysOnTop":"yes","darkMode":false,"profiles":{}}'
+        Assert-True (-not (Read-MelProfileStore -Path $p).AlwaysOnTop) 'non-bool and legacy darkMode ignored'
     }
     Test 'one-point and zero-point lists survive a round-trip' {
         foreach ($n in 0,1) {
@@ -1358,6 +2743,107 @@ function Invoke-SelfTest {
         $d = Add-MelPoint -Points $pts -Mode 0 -X 9 -Y 9
         Assert-True ($d.Length -eq 3 -and $d[0].X -eq 1) 'Cursor mode unchanged'
     }
+    Test 'double-click hold counts twice in validation' {
+        $s = New-Valid; $s.IsDouble = $true; $s.DelayMs = 50; $s.HoldMs = 25
+        Assert-True (($s.Validate() -join ';') -match 'HoldMs') '2 * hold < delay'
+        $s.HoldMs = 24; Assert-True ($s.Validate().Length -eq 0) 'valid double hold'
+        $s.PositionMode = 1; $s.Movement = 1; $s.DelayMs = 100; $s.HoldMs = 20; $s.GlideMs = 60
+        Assert-True (($s.Validate() -join ';') -match 'GlideMs') 'glide < delay - 2*hold'
+        $s.GlideMs = 59; Assert-True ($s.Validate().Length -eq 0) 'valid double glide'
+    }
+    Test 'invalid delay produces no spurious HoldMs or GlideMs errors' {
+        $s = New-Valid; $s.DelayMs = 0; $s.HoldMs = 0
+        $e = $s.Validate(); Assert-True ($e.Length -eq 1 -and $e[0] -like 'DelayMs:*') ($e -join '; ')
+        $s = New-Valid; $s.RandomDelay = $true; $s.MinDelayMs = 0; $s.MaxDelayMs = 100; $s.HoldMs = 0
+        $e = $s.Validate(); Assert-True ($e.Length -eq 1 -and $e[0] -like 'MinDelayMs:*') ($e -join '; ')
+    }
+    Test 'manual move during glide stops with mouse moved and does not overwrite cursor' {
+        $s = New-Fast; $s.PositionMode = 1; $s.Points = New-Pts @(,@(300,300,0)); $s.Movement = 1; $s.GlideMs = 50
+        $s.DelayMs = 100; $s.RestoreCursor = $true; $s.StopOnManualMove = $true
+        $f = New-Object MelFakeInput $true; $f.CursorX = 10; $f.CursorY = 10
+        $f.ManualMoveAtWait = 3; $f.ManualMoveToX = 900; $f.ManualMoveToY = 900
+        $e = Invoke-FakeRun $s $f
+        Assert-True ($e.StopReason -eq 'mouse moved' -and $e.ClickCount -eq 0) "reason=$($e.StopReason) clicks=$($e.ClickCount)"
+        Assert-True ($f.CursorX -eq 900 -and $f.CursorY -eq 900) "cursor=$($f.CursorX),$($f.CursorY)"
+    }
+    Test 'glide does not move cursor for a click past durationEnd' {
+        $s = New-Fast; $s.PositionMode = 2; $s.Points = New-Pts @(@(100,100,0),@(500,500,0))
+        $s.Movement = 1; $s.GlideMs = 50; $s.DelayMs = 100; $s.DurationSec = 1
+        $f = New-Object MelFakeInput $true; $f.CursorX = 0; $f.CursorY = 0
+        $e = Invoke-FakeRun $s $f
+        Assert-True ($e.StopReason -eq 'duration' -and $e.ClickCount -eq 10) "reason=$($e.StopReason) clicks=$($e.ClickCount)"
+        Assert-True ($f.CursorX -eq 500 -and $f.CursorY -eq 500) "cursor moved to $($f.CursorX),$($f.CursorY)"
+    }
+    Test 'medium stall between 1x and 2x delay causes no burst click' {
+        $s = New-Fast; $s.DelayMs = 100; $s.MaxClicks = 6; $f = New-Object MelFakeInput $true
+        $f.StallAfterClick = 3; $f.StallMs = 190
+        [void](Invoke-FakeRun $s $f)
+        Assert-True (($f.ClickTimes[3] - $f.ClickTimes[2]) -ge 190) 'stall seen'
+        Assert-True (($f.ClickTimes[4] - $f.ClickTimes[3]) -ge 99) "burst gap $($f.ClickTimes[4] - $f.ClickTimes[3])"
+    }
+    Test 'countdown is initialized immediately on Start' {
+        $s = New-Fast; $s.StartTimerSec = 5; $f = New-Object MelFakeInput $false
+        $e = New-Object MelEngine $f; $e.Start($s)
+        $rem = $e.CountdownRemainingSec
+        $e.Stop(); [void]$e.Join(500)
+        Assert-True ($rem -ge 4 -and $rem -le 5) "got $rem"
+    }
+    Test 'Merge-MelValidSettings preserves valid edits while keeping last valid bad fields' {
+        $base = New-Valid; $base.HoldMs = 10; $base.Points = New-Pts @(,@(1,2,30))
+        $cand = $base.Clone(); $cand.Button = 1; $cand.DelayMs = 250; $cand.HoldMs = 99; $cand.MaxClicks = 50
+        $cand.Points = New-Pts @(@(10,20,9999999),@(30,40,0))
+        $m = Merge-MelValidSettings -Base $base -Candidate $cand -BadFields @{ HoldMs = 'err' } -BadPointDelays @(0)
+        Assert-True ($m.Button -eq 1 -and $m.DelayMs -eq 250 -and $m.MaxClicks -eq 50) 'valid scalars kept'
+        Assert-True ($m.HoldMs -eq 10) 'bad scalar kept old valid value'
+        Assert-True ($m.Points.Length -eq 2 -and $m.Points[0].X -eq 10 -and $m.Points[0].DelayMs -eq 30 -and $m.Points[1].X -eq 30) 'points merged'
+        Assert-True ($m.Validate().Length -eq 0) 'merged is valid'
+
+        $cand2 = $base.Clone(); $cand2.Button = 2; $cand2.DelayMs = 5
+        $m2 = Merge-MelValidSettings -Base $base -Candidate $cand2 -BadFields @{ HoldMs = 'err' } -BadPointDelays @()
+        Assert-True ($m2.Button -eq 2 -and $m2.DelayMs -eq 100 -and $m2.HoldMs -eq 10 -and $m2.Validate().Length -eq 0) 'cross-field conflict resolved'
+    }
+    Test 'core source excludes test-only MelFakeInput' {
+        Assert-True ($script:MelCoreSource -notmatch 'MelFakeInput') 'MelCoreSource clean'
+        Assert-True ($script:MelTestSource -match 'class MelFakeInput') 'MelTestSource has fake'
+    }
+    Test 'More options summary and friendly error names' {
+        $s = New-Valid
+        Assert-True ((Format-MoreSummary $s) -eq ('3s start ' + [char]0x00B7 + ' F6')) (Format-MoreSummary $s)
+        $s.DurationSec = 10; $s.MaxClicks = 50; $s.HoldMs = 15; $s.PositionMode = 2; $s.JitterPx = 5; $s.RestoreCursor = $true; $s.StopOnManualMove = $false
+        $sum = Format-MoreSummary $s
+        Assert-True ($sum -match '3s start' -and $sum -match '10s limit' -and $sum -match '50 clicks' -and $sum -match '15ms hold' -and $sum -match '5px jitter' -and $sum -match 'restore' -and $sum -match 'free mouse' -and $sum -match 'F6/F7') $sum
+        Assert-True ((Format-MelError 'HoldMs: must be 0 to 50') -eq 'Button hold: must be 0 to 50') 'friendly hold'
+        Assert-True ((Format-MelError 'Points: record at least one point') -eq 'Points: record at least one point') 'pass-through'
+    }
+    Test 'real time: long wait uses a single Wait call and stops immediately' {
+        $s = New-Fast; $s.DelayMs = 3600000; $f = New-Object MelFakeInput $false
+        $e = New-Object MelEngine $f; $e.Start($s); Start-Sleep -Milliseconds 120
+        $waits = $f.WaitCount
+        $w = [Diagnostics.Stopwatch]::StartNew(); $e.Stop(); [void]$e.Join(1000); $w.Stop()
+        Assert-True ($waits -eq 1) "expected 1 wait call, got $waits"
+        Assert-True ($w.ElapsedMilliseconds -lt 25) "stop took $($w.ElapsedMilliseconds) ms"
+    }
+    Test 'real time: MelNative wait wakes immediately on SignalStop' {
+        $s = New-Fast; $s.StartTimerSec = 10
+        $e = New-Object MelEngine (New-Object MelNative)
+        $e.Start($s); Start-Sleep -Milliseconds 100
+        $w = [Diagnostics.Stopwatch]::StartNew()
+        $e.Stop(); $done = $e.Join(1000)
+        $w.Stop()
+        Assert-True ($done -and $e.ClickCount -eq 0 -and $e.StopReason -eq 'stopped') "done=$done clicks=$($e.ClickCount) reason=$($e.StopReason)"
+        Assert-True ($w.ElapsedMilliseconds -lt 30) "stop took $($w.ElapsedMilliseconds) ms"
+    }
+    Test 'real time: ElapsedMs tracks live time during run and freezes on stop' {
+        $s = New-Fast; $s.DelayMs = 500; $f = New-Object MelFakeInput $false
+        $e = New-Object MelEngine $f; $e.Start($s); Start-Sleep -Milliseconds 150
+        $live = $e.ElapsedMs
+        $e.Stop(); [void]$e.Join(1000)
+        $after = $e.ElapsedMs
+        Start-Sleep -Milliseconds 60
+        $frozen = $e.ElapsedMs
+        Assert-True ($live -ge 50) "live=$live"
+        Assert-True ($after -ge $live -and $frozen -eq $after) "after=$after frozen=$frozen"
+    }
 
     Remove-TempDirs
     Write-Host "$script:TestPassed passed, $script:TestFailed failed"
@@ -1372,6 +2858,7 @@ function New-MelShortcut {
     $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
     $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + $PSCommandPath + '"'
     $link.WorkingDirectory = $dir
+    $link.IconLocation = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0'
     $link.WindowStyle = 7
     $link.Save()
     Write-Host $path
@@ -1396,28 +2883,30 @@ function Add-MelPoint {
 }
 
 $script:FormFields = @(
-    @{ N = 'Button';        G = 'Click';  L = 'Button';                   Items = 'Left', 'Right', 'Middle' },
-    @{ N = 'IsDouble';      G = 'Click';  L = 'Type';                     Items = 'Single', 'Double'; Bool = $true },
-    @{ N = 'HoldMs';        G = 'Click';  L = 'Hold (ms)' },
-    @{ N = 'RandomDelay';   G = 'Timing'; L = 'Delay mode';               Items = 'Fixed', 'Random'; Bool = $true },
-    @{ N = 'DelayMs';       G = 'Timing'; L = 'Delay (ms)';               Random = $false },
-    @{ N = 'MinDelayMs';    G = 'Timing'; L = 'Min delay (ms)';           Random = $true },
-    @{ N = 'MaxDelayMs';    G = 'Timing'; L = 'Max delay (ms)';           Random = $true },
-    @{ N = 'StartTimerSec'; G = 'Timing'; L = 'Start timer (s)' },
-    @{ N = 'DurationSec';   G = 'Timing'; L = 'Duration (s, 0 = no limit)' },
-    @{ N = 'MaxClicks';     G = 'Timing'; L = 'Max clicks (0 = no limit)' },
-    @{ N = 'PositionMode';  G = 'Position'; L = 'Mode';                   Items = 'Cursor', 'Fixed point', 'Sequence' },
-    @{ N = 'Movement';      G = 'Position'; L = 'Movement';               Items = 'Jump', 'Glide'; Pos = 'Point' },
-    @{ N = 'GlideMs';       G = 'Position'; L = 'Glide (ms)';             Pos = 'Glide' },
-    @{ N = 'JitterPx';      G = 'Position'; L = 'Jitter (px)';            Pos = 'Point' },
-    @{ N = 'StopOnManualMove'; G = 'Position'; L = 'Stop on manual mouse move'; Check = $true; Pos = 'Point' },
-    @{ N = 'RestoreCursor'; G = 'Position'; L = 'Restore cursor after each click'; Check = $true; Pos = 'Point' }
+    @{ N = 'Button';           Items = 'Left', 'Right', 'Middle' },
+    @{ N = 'IsDouble';         Items = 'Single', 'Double'; Bool = $true },
+    @{ N = 'HoldMs';           More = $true },
+    @{ N = 'RandomDelay';      Items = 'Fixed', 'Random'; Bool = $true },
+    @{ N = 'DelayMs';          Random = $false },
+    @{ N = 'MinDelayMs';       Random = $true },
+    @{ N = 'MaxDelayMs';       Random = $true },
+    @{ N = 'StartTimerSec';    More = $true },
+    @{ N = 'DurationSec';      More = $true },
+    @{ N = 'MaxClicks';        More = $true },
+    @{ N = 'PositionMode';     Items = 'Cursor', 'Fixed point', 'Sequence' },
+    @{ N = 'Movement';         Items = 'Jump', 'Glide'; Pos = 'Point' },
+    @{ N = 'GlideMs';          Pos = 'Glide' },
+    @{ N = 'JitterPx';         Pos = 'Point'; More = $true },
+    @{ N = 'StopOnManualMove'; Check = $true; Pos = 'Point'; More = $true },
+    @{ N = 'RestoreCursor';    Check = $true; Pos = 'Point'; More = $true }
 )
+
+$script:MoreFieldNames = @('HoldMs', 'StartTimerSec', 'DurationSec', 'MaxClicks', 'JitterPx', 'StopOnManualMove', 'RestoreCursor')
 
 $script:FieldTips = @{
     Button = 'Mouse button to click.'
     IsDouble = 'Single or double click. A double click counts as one click.'
-    HoldMs = '0 to 50 ms. Time the button stays down. Must be less than the shortest delay.'
+    HoldMs = '0 to 50 ms. Time the button stays down (applied to each click in a double click). Total hold must be less than the shortest delay.'
     RandomDelay = 'Fixed: the same delay each time. Random: a new delay between Min and Max for each click.'
     DelayMs = '1 to 3600000 ms from one click to the next.'
     MinDelayMs = '1 to 3600000 ms. Must not exceed Max delay.'
@@ -1427,7 +2916,7 @@ $script:FieldTips = @{
     MaxClicks = '0 or more. 0 means no limit.'
     PositionMode = 'Cursor: click where the cursor is. Fixed point: click the first point in the list. Sequence: click each point in order, then loop.'
     Movement = 'Jump: move straight to the point. Glide: move smoothly over the Glide time.'
-    GlideMs = '0 to 2000 ms. Must be less than the shortest delay minus Hold.'
+    GlideMs = '0 to 2000 ms. Must be less than the shortest delay minus total hold time.'
     JitterPx = '0 to 50 px. Each click lands within this distance of the point on each axis.'
     StopOnManualMove = 'Stop the run if you move the mouse more than 10 px.'
     RestoreCursor = 'Move the cursor back to where it was after each click.'
@@ -1446,12 +2935,20 @@ function Format-Rate($s) {
     'Rate: ' + (& $one $(if ($s.RandomDelay) { $s.MinDelayMs } else { $s.DelayMs }))
 }
 
-function Get-MelSystemDark {
-    try {
-        (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop) -eq 0
-    } catch {
-        $false
+function Format-MoreSummary($s) {
+    $parts = @()
+    if ($s.StartTimerSec -gt 0) { $parts += "$($s.StartTimerSec)s start" }
+    if ($s.DurationSec -gt 0) { $parts += "$($s.DurationSec)s limit" }
+    if ($s.MaxClicks -gt 0) { $parts += "$($s.MaxClicks) clicks" }
+    if ($s.HoldMs -gt 0) { $parts += "$($s.HoldMs)ms hold" }
+    if ($s.PositionMode -ne 0) {
+        if ($s.JitterPx -gt 0) { $parts += "$($s.JitterPx)px jitter" }
+        if ($s.RestoreCursor) { $parts += 'restore' }
+        if (-not $s.StopOnManualMove) { $parts += 'free mouse' }
     }
+    $keys = if ($s.PositionMode -ne 0) { (Get-KeyName $s.StartStopKey) + '/' + (Get-KeyName $s.RecordKey) } else { Get-KeyName $s.StartStopKey }
+    $parts += $keys
+    $parts -join (' ' + [char]0x00B7 + ' ')
 }
 
 $script:HotkeyVks = @(0x70..0x87 | Where-Object { $_ -ne 0x7B })
@@ -1460,91 +2957,39 @@ function Get-KeyName($vk) {
     'F' + ($vk - 0x6F)
 }
 
-function Get-MelTheme($dark) {
-    $rgb = { param($r, $g, $b) [System.Drawing.Color]::FromArgb($r, $g, $b) }
-    if ($dark) {
-        return @{
-            Back = (& $rgb 32 32 32); Fore = (& $rgb 230 230 230); Field = (& $rgb 48 48 52); Bad = (& $rgb 125 40 40)
-            Border = (& $rgb 95 95 100); Header = (& $rgb 58 58 62); Select = (& $rgb 0 95 165); SelectFore = [System.Drawing.Color]::White
-        }
+function Set-TogglePillStyle($btn, $active) {
+    if ($active) {
+        $btn.FillColor = [MelPalette]::ToggleOnFill
+        $btn.HoverFillColor = [MelPalette]::ToggleOnHover
+        $btn.PressFillColor = [MelPalette]::ToggleOnHover
+        $btn.BorderColor = [MelPalette]::ToggleOnBorder
+        $btn.TextColor = [MelPalette]::ToggleOnFore
+    } else {
+        $btn.FillColor = [MelPalette]::BtnFill
+        $btn.HoverFillColor = [MelPalette]::BtnHover
+        $btn.PressFillColor = [MelPalette]::BtnPress
+        $btn.BorderColor = [MelPalette]::Border
+        $btn.TextColor = [MelPalette]::Fore
     }
-    @{
-        Back = [System.Drawing.Color]::Empty; Fore = [System.Drawing.Color]::Empty
-        Field = [System.Drawing.SystemColors]::Window; Bad = (& $rgb 255 200 200)
-        Border = [System.Drawing.SystemColors]::ControlDark; Header = [System.Drawing.SystemColors]::Control
-        Select = [System.Drawing.SystemColors]::Highlight; SelectFore = [System.Drawing.SystemColors]::HighlightText
-    }
+    $btn.DisabledFillColor = [MelPalette]::BtnDisabled
+    $btn.DisabledTextColor = [MelPalette]::Disabled
+    $btn.HasBorder = $true
+    $btn.Invalidate()
 }
 
-function Set-MelTheme($root) {
-    if (-not $script:RecreateHandle) {
-        $script:RecreateHandle = [System.Windows.Forms.Control].GetMethod('RecreateHandle', [System.Reflection.BindingFlags]'NonPublic, Instance')
+function Set-StatusState($text, $kind) {
+    $dot = switch ($kind) {
+        'Running'   { [MelPalette]::DotRun }
+        'Countdown' { [MelPalette]::DotWarn }
+        'Error'     { [MelPalette]::DotErr }
+        'Stopped'   { [MelPalette]::DotIdle }
+        default     { [MelPalette]::DotReady }
     }
-    $t = $script:Theme
-    $dark = [bool]$script:Store.DarkMode
-    $queue = New-Object System.Collections.Queue
-    $queue.Enqueue($root)
-    while ($queue.Count -gt 0) {
-        $c = $queue.Dequeue()
-        foreach ($k in $c.Controls) { $queue.Enqueue($k) }
-        if ([object]::ReferenceEquals($c, $script:Ui.Button)) { continue }
-        if ($c -is [System.Windows.Forms.TextBox]) {
-            $c.BorderStyle = if ($dark) { 'FixedSingle' } else { 'Fixed3D' }
-            $c.BackColor = $t.Field
-            $c.ForeColor = $t.Fore
-        } elseif ($c -is [System.Windows.Forms.ComboBox]) {
-            $c.FlatStyle = if ($dark) { 'Flat' } else { 'Standard' }
-            $c.BackColor = if ($dark) { $t.Field } else { $t.Back }
-            $c.ForeColor = $t.Fore
-            # A live DropDownList combo keeps its old background until its handle is recreated.
-            if ($c.IsHandleCreated) { $script:RecreateHandle.Invoke($c, $null) }
-        } elseif ($c -is [System.Windows.Forms.Button]) {
-            $c.ForeColor = $t.Fore
-            if ($dark) {
-                $c.FlatStyle = 'Flat'
-                $c.FlatAppearance.BorderColor = $t.Border
-                $c.BackColor = $t.Field
-            } else {
-                $c.FlatStyle = 'Standard'
-                $c.BackColor = $t.Back
-                $c.UseVisualStyleBackColor = $true
-            }
-        } elseif ($c -is [System.Windows.Forms.DataGridView]) {
-            $c.BackgroundColor = $t.Field
-            $c.GridColor = $t.Border
-            $c.EnableHeadersVisualStyles = -not $dark
-            $c.DefaultCellStyle.BackColor = $t.Field
-            $c.DefaultCellStyle.ForeColor = if ($dark) { $t.Fore } else { [System.Drawing.SystemColors]::ControlText }
-            $c.DefaultCellStyle.SelectionBackColor = $t.Select
-            $c.DefaultCellStyle.SelectionForeColor = $t.SelectFore
-            $c.ColumnHeadersDefaultCellStyle.BackColor = $t.Header
-            $c.ColumnHeadersDefaultCellStyle.SelectionBackColor = $t.Header
-            $c.ColumnHeadersDefaultCellStyle.ForeColor = if ($dark) { $t.Fore } else { [System.Drawing.SystemColors]::WindowText }
-        } else {
-            $c.BackColor = $t.Back
-            $c.ForeColor = $t.Fore
-        }
-    }
-    if ($root.IsHandleCreated) { [MelDark]::SetTitleBar($root.Handle, $dark) }
+    $script:Ui.StatusBar.SetState($text, $dot)
 }
 
-function Set-DarkMode($on) {
-    $script:Store.DarkMode = [bool]$on
-    $script:Theme = Get-MelTheme $on
-    $script:Loading = $true
-    try {
-        Set-MelTheme $script:Ui.Form
-        $script:Ui.Status.ForeColor = $script:Theme.Fore
-        $script:Ui.Pos.ForeColor = $script:Theme.Fore
-        $script:Shown = @{}
-    } finally {
-        $script:Loading = $false
-    }
-    Update-Validation
-}
-
-function Set-StatusText($text) {
-    if ($script:Ui.Status.Text -ne $text) { $script:Ui.Status.Text = $text }
+function Set-StatusText($text, $kind = 'Ready') {
+    Set-StatusState $text $kind
 }
 
 function Format-Elapsed($ms) {
@@ -1562,33 +3007,141 @@ function Test-FieldRelevant($f) {
     $script:Ui.Fields['RandomDelay'].SelectedIndex -eq [int]$f.Random
 }
 
+function Ensure-MelGrid {
+    $ui = $script:Ui
+    if ($null -ne $ui.Grid) { return }
+    $k = $ui.Button.Height / 38.0
+    $s = { param($v) [int][Math]::Round($v * $k) }
+
+    $gridWrap = New-Object MelCardPanel
+    $gridWrap.BackColor = [MelPalette]::Field
+    $gridWrap.SurfaceColor = [MelPalette]::Field
+    $gridWrap.BorderColor = [MelPalette]::FieldBorder
+    $gridWrap.CornerRadius = 2
+    $gridWrap.Padding = New-Object System.Windows.Forms.Padding(1)
+    $gridWrap.Location = New-Object System.Drawing.Point((& $s 14), (& $s 78))
+    $gridWrap.Size = New-Object System.Drawing.Size((& $s 404), (& $s 80))
+
+    $grid = New-Object System.Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'
+    $grid.BorderStyle = 'None'
+    $grid.CellBorderStyle = 'SingleHorizontal'
+    $grid.ColumnHeadersBorderStyle = 'Single'
+    $grid.ColumnHeadersHeight = & $s 23
+    $grid.RowTemplate.Height = & $s 22
+    $padH = & $s 5
+    $grid.DefaultCellStyle.Padding = New-Object System.Windows.Forms.Padding($padH, 0, $padH, 0)
+    $grid.ColumnHeadersDefaultCellStyle.Padding = New-Object System.Windows.Forms.Padding($padH, 0, $padH, 0)
+    $grid.BackgroundColor = [MelPalette]::Field
+    $grid.GridColor = [MelPalette]::Border
+    $grid.EnableHeadersVisualStyles = $false
+    $grid.DefaultCellStyle.BackColor = [MelPalette]::Field
+    $grid.DefaultCellStyle.ForeColor = [MelPalette]::Fore
+    $grid.DefaultCellStyle.SelectionBackColor = [MelPalette]::Select
+    $grid.DefaultCellStyle.SelectionForeColor = [MelPalette]::SelectFore
+    $grid.ColumnHeadersDefaultCellStyle.BackColor = [MelPalette]::Header
+    $grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = [MelPalette]::Header
+    $grid.ColumnHeadersDefaultCellStyle.ForeColor = [MelPalette]::Muted
+    $grid.AllowUserToAddRows = $false
+    $grid.AllowUserToDeleteRows = $false
+    $grid.AllowUserToResizeRows = $false
+    $grid.RowHeadersVisible = $false
+    $grid.MultiSelect = $false
+    $grid.SelectionMode = 'FullRowSelect'
+    $grid.ColumnHeadersHeightSizeMode = 'DisableResizing'
+    $grid.AutoSizeColumnsMode = 'Fill'
+    foreach ($h in 'X', 'Y', 'Delay (ms)') {
+        $col = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+        $col.HeaderText = $h
+        $col.SortMode = 'NotSortable'
+        [void]$grid.Columns.Add($col)
+    }
+    $grid.Add_CellValueChanged($script:OnFieldChange)
+    $gridWrap.Controls.Add($grid)
+    $ui.TargetCard.Controls.Add($gridWrap)
+    $ui.Grid = $grid
+    $ui.PointControls += $gridWrap
+
+    if ($null -ne $script:PendingPoints) {
+        $pts = $script:PendingPoints
+        $script:PendingPoints = $null
+        Set-GridPoints $pts
+    }
+}
+
 function Update-Layout {
     $ui = $script:Ui
-    $sig = '{0}|{1}|{2}' -f $ui.Fields['RandomDelay'].SelectedIndex, $ui.Fields['PositionMode'].SelectedIndex, $ui.Fields['Movement'].SelectedIndex
+    $rand = $ui.Fields['RandomDelay'].SelectedIndex
+    $mode = $ui.Fields['PositionMode'].SelectedIndex
+    $move = $ui.Fields['Movement'].SelectedIndex
+    $more = [bool]$script:MoreOpen
+    $sig = '{0}|{1}|{2}|{3}' -f $rand, $mode, $move, $more
     if ($sig -eq $script:LayoutSig) { return }
     $script:LayoutSig = $sig
-    $k = $ui.Button.Height / 32.0
+    $k = $ui.Button.Height / 38.0
+    $s = { param($v) [int][Math]::Round($v * $k) }
+
     $ui.Form.SuspendLayout()
-    $colY = @{}
-    foreach ($g in $ui.Groups) {
-        if (-not $colY.ContainsKey($g.X)) { $colY[$g.X] = 78 }
-        $ry = 22
-        foreach ($r in $g.Rows) {
-            $show = Test-FieldRelevant $r.F
-            for ($i = 0; $i -lt $r.C.Count; $i++) {
-                $r.C[$i].Visible = $show
-                if ($show) { $r.C[$i].Top = [int](($ry + $r.Off[$i]) * $k) }
-            }
-            if ($show) { $ry += $r.H }
-        }
-        $g.Box.Top = [int]($colY[$g.X] * $k)
-        $g.Box.Height = [int](($ry + 10) * $k)
-        $colY[$g.X] += $ry + 16
+
+    # Card 1: Click & Timing
+    $isRand = $rand -eq 1
+    $ui.DelayLabel.Visible = -not $isRand
+    $ui.Fields['DelayMs'].Visible = -not $isRand
+    $ui.RangeLabel.Visible = $isRand
+    $ui.Fields['MinDelayMs'].Visible = $isRand
+    $ui.RangeDash.Visible = $isRand
+    $ui.Fields['MaxDelayMs'].Visible = $isRand
+    if ($isRand) {
+        $ui.Rate.Location = New-Object System.Drawing.Point((& $s 112), (& $s 146))
+        $ui.Rate.Size = New-Object System.Drawing.Size((& $s 306), (& $s 18))
+        $card1H = 172
+    } else {
+        $ui.Rate.Location = New-Object System.Drawing.Point((& $s 254), (& $s 119))
+        $ui.Rate.Size = New-Object System.Drawing.Size((& $s 164), (& $s 20))
+        $card1H = 154
     }
-    $y = ($colY.Values | Measure-Object -Maximum).Maximum
-    $ui.Inputs.Height = [int]($y * $k)
-    $ui.Button.Top = [int](($y + 4) * $k)
-    $ui.Form.ClientSize = New-Object System.Drawing.Size($ui.Form.ClientSize.Width, [int](($y + 66) * $k))
+    $ui.ClickCard.Top = & $s 48
+    $ui.ClickCard.Height = & $s $card1H
+    $y = 48 + $card1H + 8
+
+    # Card 2: Target
+    $hasPts = $mode -ne 0
+    if ($hasPts) { Ensure-MelGrid }
+    $ui.CursorHint.Visible = -not $hasPts
+    foreach ($c in $ui.PointControls) { $c.Visible = $hasPts }
+    $ui.Fields['GlideMs'].Visible = $hasPts -and ($move -eq 1)
+    if ($null -ne $ui.Grid) { $ui.Grid.Columns[2].Visible = ($mode -eq 2) }
+    $card2H = if ($hasPts) { 202 } else { 74 }
+    $ui.TargetCard.Top = & $s $y
+    $ui.TargetCard.Height = & $s $card2H
+    $y += $card2H + 8
+
+    # Collapsible More options
+    $ui.MoreBtn.Top = & $s $y
+    $ui.MoreBtn.Text = ($(if ($more) { [char]0x25BE } else { [char]0x25B8 }) + '  More options')
+    $y += 30
+    $ui.MoreCard.Visible = $more
+    if ($more) {
+        $y += 6
+        $ui.MoreCard.Top = & $s $y
+        foreach ($c in $ui.MorePointControls) { $c.Visible = $hasPts }
+        $hkY = if ($hasPts) { 142 } else { 82 }
+        $ui.StartKeyLabel.Top = & $s ($hkY + 3)
+        $ui.Keys['StartStopKey'].Top = & $s $hkY
+        $ui.RecordKeyLabel.Top = & $s ($hkY + 3)
+        $ui.Keys['RecordKey'].Top = & $s $hkY
+        $moreH = if ($hasPts) { 178 } else { 120 }
+        $ui.MoreCard.Height = & $s $moreH
+        $y += $moreH
+    }
+
+    $y += 10
+    $ui.Inputs.Height = & $s $y
+    $ui.Button.Top = & $s $y
+    $y += 38 + 10
+    $ui.StatusBar.Top = & $s $y
+    $ui.StatusBar.Width = $ui.Form.ClientSize.Width
+    $ui.Form.ClientSize = New-Object System.Drawing.Size($ui.Form.ClientSize.Width, (& $s ($y + 28)))
     $ui.Form.ResumeLayout()
 }
 
@@ -1597,11 +3150,15 @@ function Update-PosTimer {
     $on = (-not $script:Running) -and $ui.Fields['PositionMode'].SelectedIndex -ne 0 -and $ui.Form.WindowState -ne 'Minimized'
     if ($ui.PosTimer.Enabled -eq $on) { return }
     $ui.PosTimer.Enabled = $on
-    if (-not $on) { $ui.Pos.Text = '' }
+    if ($on) { $ui.StatusBar.PollCursor() } else { $ui.StatusBar.ClearRight() }
 }
 
 function Set-GridPoints($points) {
     $grid = $script:Ui.Grid
+    if ($null -eq $grid) {
+        $script:PendingPoints = if ($null -ne $points) { $points } else { New-Object MelPoint[] 0 }
+        return
+    }
     $was = $script:Loading
     $script:Loading = $true
     $grid.Rows.Clear()
@@ -1614,6 +3171,21 @@ function Set-GridPoints($points) {
 
 function Read-GridPoints([switch]$Strict) {
     $grid = $script:Ui.Grid
+    if ($null -eq $grid) {
+        if ($null -ne $script:PendingPoints -and $script:PendingPoints.Length -gt 0) {
+            $copy = New-Object MelPoint[] $script:PendingPoints.Length
+            for ($i = 0; $i -lt $script:PendingPoints.Length; $i++) {
+                $p = New-Object MelPoint
+                $p.X = $script:PendingPoints[$i].X
+                $p.Y = $script:PendingPoints[$i].Y
+                $p.DelayMs = $script:PendingPoints[$i].DelayMs
+                $copy[$i] = $p
+            }
+            return ,$copy
+        }
+        return ,(New-Object MelPoint[] 0)
+    }
+    if ($grid.Rows.Count -eq 0) { return ,(New-Object MelPoint[] 0) }
     $mode = $script:Ui.Fields['PositionMode'].SelectedIndex
     $old = $script:Current.Points
     $list = New-Object System.Collections.ArrayList
@@ -1622,8 +3194,10 @@ function Read-GridPoints([switch]$Strict) {
         $vals = @(0, 0, 0)
         foreach ($i in 0..2) {
             $cell = $row.Cells[$i]
-            $cell.Style.BackColor = [System.Drawing.Color]::Empty
-            $cell.ErrorText = ''
+            if ($cell.HasStyle -and $cell.Style.BackColor -ne [System.Drawing.Color]::Empty) {
+                $cell.Style.BackColor = [System.Drawing.Color]::Empty
+            }
+            if ($cell.ErrorText) { $cell.ErrorText = '' }
             $text = "$($cell.Value)".Trim()
             if ($i -eq 2 -and $text -eq '') { continue }
             $v = 0
@@ -1631,12 +3205,13 @@ function Read-GridPoints([switch]$Strict) {
                 $vals[$i] = $v
                 continue
             }
-            $used = $Strict -or ($mode -eq 2) -or ($mode -eq 1 -and $row.Index -eq 0 -and $i -lt 2)
+            $used = $Strict -or ($mode -eq 2) -or ($mode -eq 1 -and $i -lt 2)
             if ($used) {
-                $cell.Style.BackColor = $script:Theme.Bad
+                $cell.Style.BackColor = [MelPalette]::Bad
                 $cell.ErrorText = 'Enter a whole number.'
                 $script:ParseErrors += "Points: row $($row.Index + 1) $($names[$i]): enter a whole number"
-            } elseif ($row.Index -lt $old.Length) {
+            }
+            if ($row.Index -lt $old.Length) {
                 $o = $old[$row.Index]
                 $vals[$i] = @($o.X, $o.Y, $o.DelayMs)[$i]
             }
@@ -1649,12 +3224,14 @@ function Read-GridPoints([switch]$Strict) {
 }
 
 function Invoke-GridEdit([scriptblock]$Action) {
+    $script:Notice = ''
     $script:Loading = $true
     try { & $Action } finally { $script:Loading = $false }
     Update-Validation
 }
 
 function Move-GridRow($step) {
+    Ensure-MelGrid
     $grid = $script:Ui.Grid
     [void]$grid.EndEdit()
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -1672,6 +3249,7 @@ function Move-GridRow($step) {
 }
 
 function Remove-GridRow {
+    Ensure-MelGrid
     $grid = $script:Ui.Grid
     [void]$grid.EndEdit()
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -1685,24 +3263,31 @@ function Remove-GridRow {
 }
 
 function Clear-GridRows {
+    if ($null -eq $script:Ui.Grid) { $script:PendingPoints = New-Object MelPoint[] 0; Update-Validation; return }
     [void]$script:Ui.Grid.EndEdit()
     Invoke-GridEdit { $script:Ui.Grid.Rows.Clear() }
 }
 
 function Add-GridRow {
+    Ensure-MelGrid
     [void]$script:Ui.Grid.EndEdit()
-    Invoke-GridEdit { [void]$script:Ui.Grid.Rows.Add('0', '0', '') }
+    Invoke-GridEdit {
+        $idx = $script:Ui.Grid.Rows.Add('0', '0', '')
+        $script:Ui.Grid.CurrentCell = $script:Ui.Grid.Rows[$idx].Cells[0]
+    }
 }
 
 function Add-RecordedPoint {
     if ($script:Running -or $script:Engine.IsRunning) { return }
     $mode = $script:Ui.Fields['PositionMode'].SelectedIndex
     if ($mode -eq 0) { return }
+    Ensure-MelGrid
     $grid = $script:Ui.Grid
     [void]$grid.EndEdit()
     $script:ParseErrors = @()
-    $pts = Read-GridPoints -Strict
-    if ($script:ParseErrors.Count -gt 0) { Set-StatusText $script:ParseErrors[0]; return }
+    $pts = Read-GridPoints
+    if ($script:ParseErrors.Count -gt 0) { Set-StatusState (Format-MelError $script:ParseErrors[0]) 'Error'; return }
+    $script:Notice = ''
     $pos = [System.Windows.Forms.Cursor]::Position
     Set-GridPoints (Add-MelPoint -Points $pts -Mode $mode -X $pos.X -Y $pos.Y)
     $grid.CurrentCell = $grid.Rows[$(if ($mode -eq 2) { $grid.Rows.Count - 1 } else { 0 })].Cells[0]
@@ -1716,13 +3301,54 @@ function Set-FieldBad($name, $msg) {
 function Sync-FieldErrors {
     foreach ($f in $script:FormFields) {
         $c = $script:Ui.Fields[$f.N]
-        if ($c -isnot [System.Windows.Forms.TextBox]) { continue }
+        if ($c -isnot [MelFieldBox]) { continue }
         $msg = [string]$script:Bad[$f.N]
         if ($script:Shown[$f.N] -ceq $msg) { continue }
         $script:Shown[$f.N] = $msg
-        $c.BackColor = if ($msg) { $script:Theme.Bad } else { $script:Theme.Field }
-        $script:Ui.Errors.SetError($c, $msg)
+        $c.HasError = [bool]$msg
+        $c.SyncColors()
+        $tip = if ($msg) { "$msg`n$($script:FieldTips[$f.N])" } else { $script:FieldTips[$f.N] }
+        $script:Ui.Tips.SetToolTip($c, $tip)
+        $script:Ui.Tips.SetToolTip($c.Input, $tip)
     }
+}
+
+function Merge-MelValidSettings {
+    param($Base, $Candidate, $BadFields, [int[]]$BadPointDelays)
+    $list = New-Object System.Collections.ArrayList
+    $oldPts = if ($null -ne $Base.Points) { $Base.Points } else { @() }
+    $candPts = if ($null -ne $Candidate.Points) { $Candidate.Points } else { @() }
+    for ($i = 0; $i -lt $candPts.Length; $i++) {
+        $p = New-Object MelPoint
+        $p.X = $candPts[$i].X
+        $p.Y = $candPts[$i].Y
+        if ($null -ne $BadPointDelays -and ($BadPointDelays -contains $i)) {
+            $p.DelayMs = if ($i -lt $oldPts.Length) { $oldPts[$i].DelayMs } else { 0 }
+        } else {
+            $p.DelayMs = $candPts[$i].DelayMs
+        }
+        [void]$list.Add($p)
+    }
+    $sanitizedPts = [MelPoint[]]$list.ToArray([MelPoint])
+
+    $fields = @($script:FormFields | ForEach-Object { $_.N } | Where-Object { -not $BadFields.ContainsKey($_) })
+
+    $tryAll = $Base.Clone()
+    foreach ($n in $fields) { $tryAll.$n = $Candidate.$n }
+    $tryAll.Points = $sanitizedPts
+    if ($tryAll.Validate().Length -eq 0) { return $tryAll }
+
+    $merged = $Base.Clone()
+    foreach ($n in $fields) {
+        if ($merged.$n -eq $Candidate.$n) { continue }
+        $probe = $merged.Clone()
+        $probe.$n = $Candidate.$n
+        if ($probe.Validate().Length -eq 0) { $merged = $probe }
+    }
+    $probe = $merged.Clone()
+    $probe.Points = $sanitizedPts
+    if ($probe.Validate().Length -eq 0) { $merged = $probe }
+    $merged
 }
 
 function Read-FormSettings {
@@ -1731,7 +3357,7 @@ function Read-FormSettings {
     $script:Bad = @{}
     foreach ($f in $script:FormFields) {
         $c = $script:Ui.Fields[$f.N]
-        if ($c -is [System.Windows.Forms.ComboBox]) {
+        if ($c -is [MelSegmented] -or $c -is [System.Windows.Forms.ComboBox]) {
             $i = $c.SelectedIndex
             $s.($f.N) = if ($f.ContainsKey('Bool')) { $i -eq 1 } else { $i }
             continue
@@ -1742,7 +3368,8 @@ function Read-FormSettings {
         }
         if (-not (Test-FieldRelevant $f)) { continue }
         $v = 0
-        if ([int]::TryParse($c.Text.Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) {
+        $raw = if ($c -is [MelFieldBox]) { $c.Input.Text } else { $c.Text }
+        if ([int]::TryParse($raw.Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) {
             $s.($f.N) = $v
         } else {
             Set-FieldBad $f.N 'Enter a whole number.'
@@ -1750,39 +3377,79 @@ function Read-FormSettings {
         }
     }
     $s.Points = Read-GridPoints
-    if ($script:ParseErrors.Count -gt 0) { return $null }
     $s
+}
+
+function Update-MoreSummary {
+    $ui = $script:Ui
+    $summary = if ($script:MoreOpen) { '' } else { Format-MoreSummary $script:Current }
+    if ($ui.MoreBtn.SecondaryText -ne $summary) {
+        $ui.MoreBtn.SecondaryText = $summary
+        $ui.MoreBtn.Invalidate()
+    }
+    $hint = 'Press {0} to record' -f (Get-KeyName $script:Current.RecordKey)
+    if ($ui.RecordHint.Text -ne $hint) { $ui.RecordHint.Text = $hint }
+}
+
+$script:FriendlyNames = @{
+    DelayMs = 'Delay'; MinDelayMs = 'Min delay'; MaxDelayMs = 'Max delay'; HoldMs = 'Button hold'
+    StartTimerSec = 'Start timer'; DurationSec = 'Duration'; MaxClicks = 'Max clicks'
+    GlideMs = 'Glide'; JitterPx = 'Jitter'; StartStopKey = 'Start/Stop key'; RecordKey = 'Record key'
+}
+
+function Format-MelError([string]$err) {
+    if ($err -match '^([A-Za-z]+): (.*)$' -and $script:FriendlyNames.ContainsKey($Matches[1])) {
+        return $script:FriendlyNames[$Matches[1]] + ': ' + $Matches[2]
+    }
+    $err
 }
 
 function Update-Validation {
     Update-Layout
     $s = Read-FormSettings
-    if ($s) {
-        $errs = @($s.Validate())
-        foreach ($e in $errs) {
-            $name, $msg = $e -split ': ', 2
-            $msg = $msg.Substring(0, 1).ToUpper() + $msg.Substring(1) + '.'
-            Set-FieldBad $name $msg
-            if ($e -match '^Points: point (\d+) delay') {
-                $cell = $script:Ui.Grid.Rows[[int]$Matches[1] - 1].Cells[2]
-                $cell.Style.BackColor = $script:Theme.Bad
+    $valErrs = @($s.Validate())
+    $badPointDelays = @()
+    foreach ($e in $valErrs) {
+        $name, $msg = $e -split ': ', 2
+        $msg = $msg.Substring(0, 1).ToUpper() + $msg.Substring(1) + '.'
+        Set-FieldBad $name $msg
+        if ($e -match '^Points: point (\d+) delay') {
+            $idx = [int]$Matches[1] - 1
+            $badPointDelays += $idx
+            if ($null -ne $script:Ui.Grid -and $idx -lt $script:Ui.Grid.Rows.Count) {
+                $cell = $script:Ui.Grid.Rows[$idx].Cells[2]
+                $cell.Style.BackColor = [MelPalette]::Bad
                 $cell.ErrorText = $msg
             }
         }
-    } else {
-        $errs = @($script:ParseErrors)
+    }
+    $errs = @($script:ParseErrors) + $valErrs
+    $needsMore = $false
+    foreach ($mf in $script:MoreFieldNames) { if ($script:Bad.ContainsKey($mf)) { $needsMore = $true; break } }
+    if ($needsMore -and -not $script:MoreOpen) {
+        $script:MoreOpen = $true
+        Update-Layout
     }
     Sync-FieldErrors
     $script:Valid = $errs.Count -eq 0
-    $rate = if ($script:Valid) { Format-Rate $s } else { '' }
+    $rate = if ($script:Valid) {
+        $r = Format-Rate $s
+        if ($s.RandomDelay) { $r } else { $r -replace '^Rate:\s*', '' }
+    } else { '' }
     if ($script:Ui.Rate.Text -ne $rate) { $script:Ui.Rate.Text = $rate }
-    if ($script:Valid) { $script:Current = $s }
+    if ($script:Valid) {
+        $script:Current = $s
+    } else {
+        $script:Current = Merge-MelValidSettings -Base $script:Current -Candidate $s -BadFields $script:Bad -BadPointDelays $badPointDelays
+    }
     $script:Errors = $errs
+    Update-MoreSummary
     if (-not $script:Running) {
         $script:Ui.Button.Enabled = $script:Valid
         $info = (@($script:Notice, $script:HotkeyNote) | Where-Object { $_ }) -join ' '
-        $script:IdleText = if ($errs.Count -gt 0) { $errs[0] } elseif ($info) { $info } else { 'Ready' }
-        Set-StatusText $script:IdleText
+        $script:IdleText = if ($errs.Count -gt 0) { Format-MelError $errs[0] } elseif ($info) { $info } else { 'Ready' }
+        $kind = if ($errs.Count -gt 0 -or $script:HotkeyNote) { 'Error' } else { 'Ready' }
+        Set-StatusState $script:IdleText $kind
     }
     Set-RunButtonText
     Update-PosTimer
@@ -1791,11 +3458,24 @@ function Update-Validation {
 function Set-RunButtonText {
     $b = $script:Ui.Button
     $text = '{0} ({1})' -f $(if ($script:Running) { 'Stop' } else { 'Start' }), (Get-KeyName $script:Current.StartStopKey)
+    $sig = '{0}|{1}|{2}' -f $text, $script:Running, $b.Enabled
+    if ($sig -eq $script:RunBtnSig) { return }
+    $script:RunBtnSig = $sig
     if ($b.Text -ne $text) { $b.Text = $text }
-    $color = if ($script:Running) { [System.Drawing.Color]::FromArgb(196, 43, 28) }
-        elseif ($b.Enabled) { [System.Drawing.Color]::FromArgb(16, 124, 16) }
-        else { [System.Drawing.Color]::FromArgb(128, 128, 128) }
-    if ($b.BackColor -ne $color) { $b.BackColor = $color }
+    if ($script:Running) {
+        $b.FillColor = [MelPalette]::StopFill
+        $b.HoverFillColor = [MelPalette]::StopHover
+        $b.PressFillColor = [MelPalette]::StopPress
+    } else {
+        $b.FillColor = [MelPalette]::StartFill
+        $b.HoverFillColor = [MelPalette]::StartHover
+        $b.PressFillColor = [MelPalette]::StartPress
+    }
+    $b.DisabledFillColor = [MelPalette]::StartDisabled
+    $b.TextColor = [System.Drawing.Color]::White
+    $b.DisabledTextColor = [MelPalette]::Disabled
+    $b.HasBorder = $false
+    $b.Invalidate()
 }
 
 function Add-Notice($text) {
@@ -1808,7 +3488,7 @@ function Update-HotkeyNote {
         $notes += (Get-KeyName $script:Current.StartStopKey) + ' is used by another app. Use the Start button.'
     }
     if ($script:KeyFailed['RecordKey']) {
-        $notes += (Get-KeyName $script:Current.RecordKey) + ' is used by another app. Pick another record key or type the coordinates in the list.'
+        $notes += (Get-KeyName $script:Current.RecordKey) + ' is used by another app. Pick another record key or type coordinates in the list.'
     }
     $script:HotkeyNote = $notes -join ' '
 }
@@ -1837,7 +3517,7 @@ function Set-HotkeyPair($ss, $rk, [switch]$Apply) {
     }
     if (-not $ok) {
         foreach ($w in $want) { $hk.Unbind($w.Id) }
-        foreach ($w in $want) { [void]$hk.Bind($w.Id, $w.Old) }
+        foreach ($w in $want) { $script:KeyFailed[$w.N] = -not [bool]$hk.Bind($w.Id, $w.Old) }
         return $false
     }
     foreach ($w in $want) { $script:KeyFailed[$w.N] = $false }
@@ -1881,8 +3561,9 @@ function Write-FormSettings($s) {
     foreach ($f in $script:FormFields) {
         $c = $script:Ui.Fields[$f.N]
         $v = $s.($f.N)
-        if ($c -is [System.Windows.Forms.ComboBox]) { $c.SelectedIndex = [int]$v }
+        if ($c -is [MelSegmented] -or $c -is [System.Windows.Forms.ComboBox]) { $c.SelectedIndex = [int]$v }
         elseif ($c -is [System.Windows.Forms.CheckBox]) { $c.Checked = [bool]$v }
+        elseif ($c -is [MelFieldBox]) { $c.Input.Text = $v.ToString() }
         else { $c.Text = $v.ToString() }
     }
     Set-GridPoints $s.Points
@@ -1900,7 +3581,7 @@ function Set-Running($on) {
 }
 
 function Sync-Current {
-    [void]$script:Ui.Grid.EndEdit()
+    if ($null -ne $script:Ui.Grid) { [void]$script:Ui.Grid.EndEdit() }
     Update-Validation
 }
 
@@ -1919,6 +3600,7 @@ function Update-ProfileBar {
     $combo.Items.Clear()
     foreach ($k in $script:Store.Profiles.Keys) { [void]$combo.Items.Add($k) }
     $combo.SelectedIndex = $combo.FindStringExact($script:ActiveProfile)
+    $combo.Invalidate()
     $script:Loading = $was
     $canEdit = $script:ActiveProfile -ine 'Default'
     $script:Ui.Rename.Enabled = $canEdit
@@ -1935,35 +3617,40 @@ function New-NameDialog($title, $initial) {
     $d = New-Object System.Windows.Forms.Form
     $d.Text = $title
     $d.Font = $script:Ui.Form.Font
+    $d.BackColor = [MelPalette]::Back
+    $d.ForeColor = [MelPalette]::Fore
     $d.FormBorderStyle = 'FixedDialog'
     $d.StartPosition = 'CenterParent'
     $d.MaximizeBox = $false
     $d.MinimizeBox = $false
     $d.ShowInTaskbar = $false
-    $d.ClientSize = New-Object System.Drawing.Size(300, 84)
-    $t = New-Object System.Windows.Forms.TextBox
-    $t.Location = New-Object System.Drawing.Point(12, 12)
-    $t.Size = New-Object System.Drawing.Size(276, 23)
-    $t.MaxLength = $script:MelProfileNameMax
-    $t.Text = $initial
-    $ok = New-Object System.Windows.Forms.Button
+    $d.ClientSize = New-Object System.Drawing.Size(320, 96)
+    $box = New-Object MelFieldBox
+    $box.BackColor = [MelPalette]::Back
+    $box.Location = New-Object System.Drawing.Point(14, 14)
+    $box.Size = New-Object System.Drawing.Size(292, 30)
+    $box.Input.MaxLength = $script:MelProfileNameMax
+    $box.Input.Text = $initial
+    $ok = New-Object MelPillButton
     $ok.Text = 'OK'
     $ok.DialogResult = 'OK'
-    $ok.Location = New-Object System.Drawing.Point(132, 48)
-    $ok.Size = New-Object System.Drawing.Size(75, 26)
-    $cancel = New-Object System.Windows.Forms.Button
+    $ok.FillColor = [MelPalette]::StartFill
+    $ok.HoverFillColor = [MelPalette]::StartHover
+    $ok.PressFillColor = [MelPalette]::StartPress
+    $ok.TextColor = [System.Drawing.Color]::White
+    $ok.HasBorder = $false
+    $ok.Location = New-Object System.Drawing.Point(150, 56)
+    $ok.Size = New-Object System.Drawing.Size(75, 28)
+    $cancel = New-Object MelPillButton
     $cancel.Text = 'Cancel'
     $cancel.DialogResult = 'Cancel'
-    $cancel.Location = New-Object System.Drawing.Point(213, 48)
-    $cancel.Size = New-Object System.Drawing.Size(75, 26)
-    $d.Controls.AddRange(@($t, $ok, $cancel))
+    $cancel.Location = New-Object System.Drawing.Point(231, 56)
+    $cancel.Size = New-Object System.Drawing.Size(75, 28)
+    $d.Controls.AddRange(@($box, $ok, $cancel))
     $d.AcceptButton = $ok
     $d.CancelButton = $cancel
-    $d.Tag = $t
-    if ($script:Store.DarkMode) {
-        Set-MelTheme $d
-        $d.Add_Shown({ [MelDark]::SetTitleBar($this.Handle, $true) })
-    }
+    $d.Tag = $box.Input
+    $d.Add_Shown({ [MelDark]::SetTitleBar($this.Handle, $true) })
     $d
 }
 
@@ -2096,294 +3783,355 @@ function Stop-MelOnFatal {
 function Update-Status {
     $e = $script:Engine
     if ($e.IsRunning) {
-        if ($e.State -eq [MelState]::Countdown) {
-            Set-StatusText "Starting in $($e.CountdownRemainingSec) s"
-        } else {
-            $clicks = $e.ClickCount
-            $text = 'Running  |  clicks {0}  |  {1}' -f $clicks, (Format-Elapsed $e.ElapsedMs)
-            $n = $script:Current.Points.Length
-            if ($script:Current.PositionMode -eq 2 -and $n -gt 0 -and $clicks -gt 0) {
-                $text += '  |  point {0}/{1}' -f (($e.CurrentPointIndex + $n - 1) % $n + 1), $n
-            }
-            Set-StatusText $text
-        }
+        $script:Ui.StatusBar.UpdateRunning(($e.StateCode -eq 1), $e.CountdownRemainingSec, $e.ClickCount, $e.ElapsedMs, $e.CurrentPointIndex, $script:Current.PositionMode, $script:Current.Points.Length)
         return
     }
+    $dot = [char]0x00B7
     Set-Running $false
-    $script:IdleText = 'Stopped: {0}  |  clicks {1}  |  {2}' -f $e.StopReason, $e.ClickCount, (Format-Elapsed $e.ElapsedMs)
-    Set-StatusText $script:IdleText
+    $script:IdleText = "Stopped: {0}  $dot  {1} clicks  $dot  {2}" -f $e.StopReason, $e.ClickCount, (Format-Elapsed $e.ElapsedMs)
+    $kind = if ($e.StopReason -like 'error:*') { 'Error' } else { 'Stopped' }
+    Set-StatusState $script:IdleText $kind
 }
 
 function Toggle-Run {
     $e = $script:Engine
     if ($e.IsRunning) { $e.Stop(); return }
-    [void]$script:Ui.Grid.EndEdit()
+    if ($script:Running) { Update-Status; return }
+    if ($null -ne $script:Ui.Grid) { [void]$script:Ui.Grid.EndEdit() }
     Update-Validation
-    if (-not $script:Valid) { Set-StatusText $script:Errors[0]; return }
+    if (-not $script:Valid) { Set-StatusState (Format-MelError $script:Errors[0]) 'Error'; return }
     $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $errs = $script:Current.ValidateForStart($vs.X, $vs.Y, $vs.Width, $vs.Height)
-    if ($errs.Length -gt 0) { Set-StatusText $errs[0]; return }
+    if ($errs.Length -gt 0) { Set-StatusState (Format-MelError $errs[0]) 'Error'; return }
+    $script:Ui.StatusBar.BeginRunTracking($script:Current.PositionMode, $script:Current.Points.Length)
     Set-Running $true
     $e.Start($script:Current)
+    $script:Ui.StatusBar.UpdateRunning(($e.StateCode -eq 1), $e.CountdownRemainingSec, $e.ClickCount, $e.ElapsedMs, $e.CurrentPointIndex, $script:Current.PositionMode, $script:Current.Points.Length)
 }
 
 function New-MelForm {
     $form = New-Object System.Windows.Forms.Form
     $form.SuspendLayout()
     $form.Text = 'MelAutoClicker'
-    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $formFont = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.Font = $formFont
+    $form.BackColor = [MelPalette]::Back
+    $form.ForeColor = [MelPalette]::Fore
     $form.FormBorderStyle = 'FixedSingle'
     $form.MaximizeBox = $false
     $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
     $form.AutoScaleMode = 'Dpi'
+    $script:AppIcon = [MelGfx]::CreateAppIcon()
+    $form.Icon = $script:AppIcon
+
+    $tips = New-Object System.Windows.Forms.ToolTip
+    $tips.AutoPopDelay = 15000
 
     $inputs = New-Object System.Windows.Forms.Panel
+    $inputs.BackColor = [MelPalette]::Back
+    $inputs.ForeColor = [MelPalette]::Fore
     $inputs.Location = New-Object System.Drawing.Point(0, 0)
+    $inputs.Size = New-Object System.Drawing.Size(460, 340)
     $form.Controls.Add($inputs)
 
-    $change = { if (-not $script:Loading) { Update-Validation } }
+    $change = { if (-not $script:Loading) { $script:Notice = ''; Update-Validation } }
+    $script:OnFieldChange = $change
 
-    $addLabel = {
-        param($text, $x, $y, $w)
+    $mkLabel = {
+        param($parent, $text, $x, $y, $w, $h = 20, [switch]$Muted, [string]$Align = 'MiddleLeft')
         $l = New-Object System.Windows.Forms.Label
         $l.Text = $text
         $l.AutoSize = $false
+        $l.TextAlign = $Align
+        $l.BackColor = $parent.BackColor
+        $l.ForeColor = if ($Muted) { [MelPalette]::Muted } else { [MelPalette]::Fore }
         $l.Location = New-Object System.Drawing.Point($x, $y)
-        $l.Size = New-Object System.Drawing.Size($w, 20)
-        $inputs.Controls.Add($l)
+        $l.Size = New-Object System.Drawing.Size($w, $h)
+        $parent.Controls.Add($l)
+        $l
     }
-    & $addLabel 'Profile' 12 15 50
-    $profileBox = New-Object System.Windows.Forms.ComboBox
-    $profileBox.DropDownStyle = 'DropDownList'
-    $profileBox.Location = New-Object System.Drawing.Point(66, 12)
-    $profileBox.Size = New-Object System.Drawing.Size(190, 23)
+
+    $mkField = {
+        param($parent, $name, $x, $y, $w, $h, $unit)
+        $box = New-Object MelFieldBox
+        $box.Location = New-Object System.Drawing.Point($x, $y)
+        $box.Size = New-Object System.Drawing.Size($w, $h)
+        $box.Unit = $unit
+        $box.Input.Add_TextChanged($change)
+        $parent.Controls.Add($box)
+        $tips.SetToolTip($box, $script:FieldTips[$name])
+        $tips.SetToolTip($box.Input, $script:FieldTips[$name])
+        $box
+    }
+
+    $mkSeg = {
+        param($parent, $name, $items, $x, $y, $w, $h)
+        $seg = New-Object MelSegmented
+        $seg.Items = [string[]]$items
+        $seg.Location = New-Object System.Drawing.Point($x, $y)
+        $seg.Size = New-Object System.Drawing.Size($w, $h)
+        $seg.Add_SelectedIndexChanged($change)
+        $parent.Controls.Add($seg)
+        $tips.SetToolTip($seg, $script:FieldTips[$name])
+        $seg
+    }
+
+    # --- Top Bar ---
+    $profileBox = New-Object MelSelect
+    $profileBox.Location = New-Object System.Drawing.Point(14, 12)
+    $profileBox.Size = New-Object System.Drawing.Size(184, 26)
     $profileBox.Add_SelectedIndexChanged({
         if (-not $script:Loading -and $script:Ui.Profile.SelectedIndex -ge 0) { Invoke-ProfileSwitch ([string]$script:Ui.Profile.SelectedItem) }
     })
+    $tips.SetToolTip($profileBox, 'Switch saved settings profile.')
     $inputs.Controls.Add($profileBox)
-    $barButtons = @{}
-    $bx = 262
-    $barDefs = @(
-        @{ T = 'Save'; W = 60; A = { Invoke-ProfileSave } },
-        @{ T = 'Save As'; W = 70; A = { Invoke-ProfileSaveAs } },
-        @{ T = 'Rename'; W = 70; A = { Invoke-ProfileRename } },
-        @{ T = 'Delete'; W = 60; A = { Invoke-ProfileDelete } }
+
+    $saveBtn = New-Object MelPillButton
+    $saveBtn.Text = 'Save'
+    $saveBtn.Location = New-Object System.Drawing.Point(204, 12)
+    $saveBtn.Size = New-Object System.Drawing.Size(54, 26)
+    $saveBtn.Add_Click({ Invoke-ProfileSave })
+    $tips.SetToolTip($saveBtn, 'Save changes to the current profile.')
+    $inputs.Controls.Add($saveBtn)
+
+    $profileMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $profileMenu.ShowImageMargin = $false
+    $profileMenu.Renderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer (New-Object MelMenuColors ([MelPalette]::Surface), ([MelPalette]::Border), ([MelPalette]::BtnHover))
+    $profileMenu.BackColor = [MelPalette]::Surface
+    $profileMenu.ForeColor = [MelPalette]::Fore
+    $miSaveAs = New-Object System.Windows.Forms.ToolStripMenuItem 'Save As...'
+    $miSaveAs.ForeColor = [MelPalette]::Fore
+    $miSaveAs.Add_Click({ Invoke-ProfileSaveAs })
+    $miRename = New-Object System.Windows.Forms.ToolStripMenuItem 'Rename...'
+    $miRename.ForeColor = [MelPalette]::Fore
+    $miRename.Add_Click({ Invoke-ProfileRename })
+    $miDelete = New-Object System.Windows.Forms.ToolStripMenuItem 'Delete'
+    $miDelete.ForeColor = [MelPalette]::Fore
+    $miDelete.Add_Click({ Invoke-ProfileDelete })
+    [void]$profileMenu.Items.AddRange(@($miSaveAs, $miRename, (New-Object System.Windows.Forms.ToolStripSeparator), $miDelete))
+
+    $menuBtn = New-Object MelPillButton
+    $menuBtn.Text = [string][char]0x2026
+    $menuBtn.Location = New-Object System.Drawing.Point(262, 12)
+    $menuBtn.Size = New-Object System.Drawing.Size(34, 26)
+    $menuBtn.Add_Click({ $script:Ui.ProfileMenu.Show($this, 0, $this.Height + 2) })
+    $tips.SetToolTip($menuBtn, 'Save As, Rename, or Delete profile.')
+    $inputs.Controls.Add($menuBtn)
+
+    $topBtn = New-Object MelPillButton
+    $topBtn.Text = 'On top'
+    $topBtn.Location = New-Object System.Drawing.Point(382, 12)
+    $topBtn.Size = New-Object System.Drawing.Size(64, 26)
+    $topBtn.Add_Click({
+        $on = -not [bool]$script:Store.AlwaysOnTop
+        $script:Store.AlwaysOnTop = $on
+        $script:Ui.Form.TopMost = $on
+        Set-TogglePillStyle $script:Ui.Top $on
+    })
+    $tips.SetToolTip($topBtn, 'Keep this window above other windows.')
+    $inputs.Controls.Add($topBtn)
+
+    $fields = @{}
+
+    # --- Card 1: Click & Timing ---
+    $clickCard = New-Object MelCardPanel
+    $clickCard.Location = New-Object System.Drawing.Point(14, 48)
+    $clickCard.Size = New-Object System.Drawing.Size(432, 154)
+    $inputs.Controls.Add($clickCard)
+
+    $lBtn = & $mkLabel $clickCard 'Button' 14 16 92 20
+    $tips.SetToolTip($lBtn, $script:FieldTips['Button'])
+    $fields['Button'] = & $mkSeg $clickCard 'Button' @('Left', 'Right', 'Middle') 112 12 306 28
+
+    $lType = & $mkLabel $clickCard 'Click' 14 50 92 20
+    $tips.SetToolTip($lType, $script:FieldTips['IsDouble'])
+    $fields['IsDouble'] = & $mkSeg $clickCard 'IsDouble' @('Single', 'Double') 112 46 306 28
+
+    $lTime = & $mkLabel $clickCard 'Timing' 14 84 92 20
+    $tips.SetToolTip($lTime, $script:FieldTips['RandomDelay'])
+    $fields['RandomDelay'] = & $mkSeg $clickCard 'RandomDelay' @('Fixed', 'Random') 112 80 306 28
+
+    $delayLabel = & $mkLabel $clickCard 'Delay' 14 118 92 20
+    $tips.SetToolTip($delayLabel, $script:FieldTips['DelayMs'])
+    $fields['DelayMs'] = & $mkField $clickCard 'DelayMs' 112 114 136 28 'ms'
+
+    $rangeLabel = & $mkLabel $clickCard 'Range' 14 118 92 20
+    $tips.SetToolTip($rangeLabel, $script:FieldTips['MinDelayMs'])
+    $fields['MinDelayMs'] = & $mkField $clickCard 'MinDelayMs' 112 114 140 28 'ms'
+    $rangeDash = & $mkLabel $clickCard 'to' 254 118 22 20 -Muted -Align 'MiddleCenter'
+    $fields['MaxDelayMs'] = & $mkField $clickCard 'MaxDelayMs' 278 114 140 28 'ms'
+
+    $rate = & $mkLabel $clickCard '' 254 119 164 20 -Muted -Align 'MiddleRight'
+
+    # --- Card 2: Target ---
+    $targetCard = New-Object MelCardPanel
+    $targetCard.Location = New-Object System.Drawing.Point(14, 210)
+    $targetCard.Size = New-Object System.Drawing.Size(432, 74)
+    $inputs.Controls.Add($targetCard)
+
+    $lPos = & $mkLabel $targetCard 'Target' 14 16 92 20
+    $tips.SetToolTip($lPos, $script:FieldTips['PositionMode'])
+    $fields['PositionMode'] = & $mkSeg $targetCard 'PositionMode' @('Cursor', 'Fixed point', 'Sequence') 112 12 306 28
+
+    $cursorHint = & $mkLabel $targetCard 'Clicks wherever your mouse pointer is.' 112 46 306 18 -Muted
+
+    $pointControls = @()
+    $recordHint = & $mkLabel $targetCard 'Press F7 to record' 14 51 152 18 -Muted
+    $pointControls += $recordHint
+
+    $bx = 172
+    $ptDefs = @(
+        @{ T = 'Add';    W = 44; A = { Add-GridRow } },
+        @{ T = 'Remove'; W = 60; A = { Remove-GridRow } },
+        @{ T = 'Up';     W = 34; A = { Move-GridRow -1 } },
+        @{ T = 'Down';   W = 46; A = { Move-GridRow 1 } },
+        @{ T = 'Clear';  W = 46; A = { Clear-GridRows } }
     )
-    foreach ($d in $barDefs) {
-        $b = New-Object System.Windows.Forms.Button
+    foreach ($d in $ptDefs) {
+        $b = New-Object MelPillButton
         $b.Text = $d.T
-        $b.Location = New-Object System.Drawing.Point($bx, 11)
-        $b.Size = New-Object System.Drawing.Size($d.W, 26)
+        $b.CornerRadius = 5
+        $b.Location = New-Object System.Drawing.Point($bx, 48)
+        $b.Size = New-Object System.Drawing.Size($d.W, 24)
         $b.Add_Click($d.A)
-        $inputs.Controls.Add($b)
-        $barButtons[$d.T] = $b
+        $targetCard.Controls.Add($b)
+        $pointControls += $b
         $bx += $d.W + 4
     }
-    $keyBoxes = @{}
-    $kx = 12
-    foreach ($k in @(@('StartStopKey', 'Start/Stop key', 92), @('RecordKey', 'Record key', 76))) {
-        & $addLabel $k[1] $kx 47 $k[2]
-        $c =New-Object System.Windows.Forms.ComboBox
-        $c.DropDownStyle = 'DropDownList'
-        foreach ($vk in $script:HotkeyVks) { [void]$c.Items.Add((Get-KeyName $vk)) }
-        $c.Location = New-Object System.Drawing.Point(($kx + $k[2] + 4), 44)
-        $c.Size = New-Object System.Drawing.Size(64, 23)
-        $keyBoxes[$k[0]] = $c
-        $inputs.Controls.Add($c)
-        $kx += $k[2] + 4 + 64 + 24
-    }
-    $darkBox = New-Object System.Windows.Forms.CheckBox
-    $darkBox.Text = 'Dark mode'
-    $darkBox.Location = New-Object System.Drawing.Point(($kx + 8), 45)
-    $darkBox.Size = New-Object System.Drawing.Size(92, 23)
-    $darkBox.Add_CheckedChanged({ if (-not $script:Loading) { Set-DarkMode $script:Ui.Dark.Checked } })
-    $inputs.Controls.Add($darkBox)
-    $topBox = New-Object System.Windows.Forms.CheckBox
-    $topBox.Text = 'Always on top'
-    $topBox.Location = New-Object System.Drawing.Point(($kx + 104), 45)
-    $topBox.Size = New-Object System.Drawing.Size(120, 23)
-    $topBox.Add_CheckedChanged({
-        $script:Store.AlwaysOnTop = $script:Ui.Top.Checked
-        $script:Ui.Form.TopMost = $script:Ui.Top.Checked
+
+    $moveLabel = & $mkLabel $targetCard 'Move' 14 168 92 20
+    $tips.SetToolTip($moveLabel, $script:FieldTips['Movement'])
+    $pointControls += $moveLabel
+    $fields['Movement'] = & $mkSeg $targetCard 'Movement' @('Jump', 'Glide') 112 164 176 28
+    $pointControls += $fields['Movement']
+    $fields['GlideMs'] = & $mkField $targetCard 'GlideMs' 296 164 122 28 'ms'
+
+    # --- Collapsible More options ---
+    $moreBtn = New-Object MelPillButton
+    $moreBtn.FillColor = [MelPalette]::Surface
+    $moreBtn.Text = ([char]0x25B8 + '  More options')
+    $moreBtn.TextAlignLeft = $true
+    $moreBtn.CornerRadius = 7
+    $moreBtn.Location = New-Object System.Drawing.Point(14, 292)
+    $moreBtn.Size = New-Object System.Drawing.Size(432, 30)
+    $moreBtn.Add_Click({
+        $script:MoreOpen = -not [bool]$script:MoreOpen
+        Update-Layout
+        Update-MoreSummary
     })
-    $inputs.Controls.Add($topBox)
-    $tips = New-Object System.Windows.Forms.ToolTip
-    $tips.AutoPopDelay = 15000
-    $tips.SetToolTip($keyBoxes.StartStopKey, 'Starts or stops a run from any app. F1 to F24, except F12.')
-    $tips.SetToolTip($keyBoxes.RecordKey, 'Records the cursor position as a point. F1 to F24, except F12.')
-    $tips.SetToolTip($darkBox, 'Dark window colours. Saved for all profiles.')
-    $tips.SetToolTip($topBox, 'Keep this window above other windows.')
-    $errors = New-Object System.Windows.Forms.ErrorProvider
-    $errors.BlinkStyle = 'NeverBlink'
-    $errors.ContainerControl = $form
+    $tips.SetToolTip($moreBtn, 'Start timer, limits, hold time, jitter, cursor safety, and hotkeys.')
+    $inputs.Controls.Add($moreBtn)
+
+    $moreCard = New-Object MelCardPanel
+    $moreCard.Location = New-Object System.Drawing.Point(14, 328)
+    $moreCard.Size = New-Object System.Drawing.Size(432, 120)
+    $moreCard.Visible = $false
+    $inputs.Controls.Add($moreCard)
+
+    $lStart = & $mkLabel $moreCard 'Start timer' 14 16 88 20
+    $tips.SetToolTip($lStart, $script:FieldTips['StartTimerSec'])
+    $fields['StartTimerSec'] = & $mkField $moreCard 'StartTimerSec' 104 12 100 28 's'
+
+    $lHold = & $mkLabel $moreCard 'Button hold' 224 16 88 20
+    $tips.SetToolTip($lHold, $script:FieldTips['HoldMs'])
+    $fields['HoldMs'] = & $mkField $moreCard 'HoldMs' 314 12 104 28 'ms'
+
+    $lDur = & $mkLabel $moreCard 'Duration' 14 50 88 20
+    $tips.SetToolTip($lDur, $script:FieldTips['DurationSec'])
+    $fields['DurationSec'] = & $mkField $moreCard 'DurationSec' 104 46 100 28 's'
+
+    $lMax = & $mkLabel $moreCard 'Max clicks' 224 50 88 20
+    $tips.SetToolTip($lMax, $script:FieldTips['MaxClicks'])
+    $fields['MaxClicks'] = & $mkField $moreCard 'MaxClicks' 314 46 104 28 ''
+
+    $morePointControls = @()
+    $jitterLabel = & $mkLabel $moreCard 'Jitter' 14 84 88 20
+    $tips.SetToolTip($jitterLabel, $script:FieldTips['JitterPx'])
+    $fields['JitterPx'] = & $mkField $moreCard 'JitterPx' 104 80 100 28 'px'
+    $morePointControls += @($jitterLabel, $fields['JitterPx'])
+
+    $stopMove = New-Object MelCheckBox
+    $stopMove.Text = 'Stop on mouse move'
+    $stopMove.Location = New-Object System.Drawing.Point(224, 83)
+    $stopMove.Size = New-Object System.Drawing.Size(194, 22)
+    $stopMove.Add_CheckedChanged($change)
+    $tips.SetToolTip($stopMove, $script:FieldTips['StopOnManualMove'])
+    $moreCard.Controls.Add($stopMove)
+    $fields['StopOnManualMove'] = $stopMove
+    $morePointControls += $stopMove
+
+    $restoreCur = New-Object MelCheckBox
+    $restoreCur.Text = 'Restore cursor after each click'
+    $restoreCur.Location = New-Object System.Drawing.Point(14, 113)
+    $restoreCur.Size = New-Object System.Drawing.Size(390, 22)
+    $restoreCur.Add_CheckedChanged($change)
+    $tips.SetToolTip($restoreCur, $script:FieldTips['RestoreCursor'])
+    $moreCard.Controls.Add($restoreCur)
+    $fields['RestoreCursor'] = $restoreCur
+    $morePointControls += $restoreCur
+
+    $startKeyLabel = & $mkLabel $moreCard 'Start / Stop' 14 85 88 20
+    $recordKeyLabel = & $mkLabel $moreCard 'Record key' 224 85 88 20
+    $keyBoxes = @{}
+    foreach ($kd in @(@('StartStopKey', 104, 100, 'Starts or stops a run from any app. F1 to F24, except F12.'),
+                      @('RecordKey',    314, 104, 'Records the cursor position as a point. F1 to F24, except F12.'))) {
+        $c = New-Object MelSelect
+        foreach ($vk in $script:HotkeyVks) { [void]$c.Items.Add((Get-KeyName $vk)) }
+        $c.Location = New-Object System.Drawing.Point($kd[1], 81)
+        $c.Size = New-Object System.Drawing.Size($kd[2], 26)
+        $tips.SetToolTip($c, $kd[3])
+        $moreCard.Controls.Add($c)
+        $keyBoxes[$kd[0]] = $c
+    }
     $keyBoxes.StartStopKey.Add_SelectedIndexChanged({ if (-not $script:Loading) { Select-Hotkey 'StartStopKey' } })
     $keyBoxes.RecordKey.Add_SelectedIndexChanged({ if (-not $script:Loading) { Select-Hotkey 'RecordKey' } })
 
-    $fields = @{}
-    $groups = @()
-    $colY = @{ 12 = 78; 374 = 78 }
-    $grid = $null
-    $pointButtons = @()
-    foreach ($g in ($script:FormFields | ForEach-Object { $_.G } | Select-Object -Unique)) {
-        $rows = @($script:FormFields | Where-Object { $_.G -eq $g })
-        $isPos = $g -eq 'Position'
-        $x = if ($isPos) { 374 } else { 12 }
-        $box = New-Object System.Windows.Forms.GroupBox
-        $box.Text = $g
-        $box.Location = New-Object System.Drawing.Point($x, $colY[$x])
-        $box.Size = New-Object System.Drawing.Size($(if ($isPos) { 380 } else { 350 }), (26 + 28 * $rows.Count + 6 + $(if ($isPos) { 146 } else { 0 })))
-        $ry = 22
-        $grows = @()
-        foreach ($f in $rows) {
-            $label = New-Object System.Windows.Forms.Label
-            $label.Text = $f.L
-            $label.AutoSize = $false
-            $label.Location = New-Object System.Drawing.Point(12, ($ry + 3))
-            $label.Size = New-Object System.Drawing.Size(165, 20)
-            if ($f.ContainsKey('Check')) {
-                $c = New-Object System.Windows.Forms.CheckBox
-                $c.Text = $f.L
-                $c.Location = New-Object System.Drawing.Point(12, $ry)
-                $c.Size = New-Object System.Drawing.Size(340, 23)
-                $c.Add_CheckedChanged($change)
-                $box.Controls.Add($c)
-                $fields[$f.N] = $c
-                $tips.SetToolTip($c, $script:FieldTips[$f.N])
-                $grows += @{ F = $f; C = @($c); Off = @(0); H = 28 }
-                $ry += 28
-                continue
-            }
-            if ($f.ContainsKey('Items')) {
-                $c = New-Object System.Windows.Forms.ComboBox
-                $c.DropDownStyle = 'DropDownList'
-                [void]$c.Items.AddRange($f.Items)
-                $c.Add_SelectedIndexChanged($change)
-            } else {
-                $c = New-Object System.Windows.Forms.TextBox
-                $c.Add_TextChanged($change)
-            }
-            $c.Location = New-Object System.Drawing.Point(185, $ry)
-            $c.Size = New-Object System.Drawing.Size($(if ($isPos) { 170 } else { 150 }), 23)
-            $box.Controls.Add($label)
-            $box.Controls.Add($c)
-            $fields[$f.N] = $c
-            $tips.SetToolTip($label, $script:FieldTips[$f.N])
-            $tips.SetToolTip($c, $script:FieldTips[$f.N])
-            if ($c -is [System.Windows.Forms.TextBox]) {
-                $errors.SetIconAlignment($c, 'MiddleLeft')
-                $errors.SetIconPadding($c, 2)
-            }
-            $grows += @{ F = $f; C = @($label, $c); Off = @(3, 0); H = 28 }
-            $ry += 28
-
-            if ($f.N -eq 'MaxDelayMs') {
-                $rate = New-Object System.Windows.Forms.Label
-                $rate.AutoSize = $false
-                $rate.Location = New-Object System.Drawing.Point(12, $ry)
-                $rate.Size = New-Object System.Drawing.Size(323, 18)
-                $rate.TextAlign = 'TopRight'
-                $box.Controls.Add($rate)
-                $grows += @{ F = @{}; C = @($rate); Off = @(0); H = 22 }
-                $ry += 22
-            }
-
-            if ($f.N -eq 'PositionMode') {
-                $grid = New-Object System.Windows.Forms.DataGridView
-                $grid.Location = New-Object System.Drawing.Point(12, $ry)
-                $grid.Size = New-Object System.Drawing.Size(356, 112)
-                $grid.AllowUserToAddRows = $false
-                $grid.AllowUserToDeleteRows = $false
-                $grid.AllowUserToResizeRows = $false
-                $grid.RowHeadersVisible = $false
-                $grid.MultiSelect = $false
-                $grid.SelectionMode = 'FullRowSelect'
-                $grid.ColumnHeadersHeightSizeMode = 'DisableResizing'
-                $grid.AutoSizeColumnsMode = 'Fill'
-                $grid.BackgroundColor = [System.Drawing.SystemColors]::Window
-                foreach ($h in 'X', 'Y', 'Delay (ms)') {
-                    $col = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
-                    $col.HeaderText = $h
-                    $col.SortMode = 'NotSortable'
-                    [void]$grid.Columns.Add($col)
-                }
-                $grid.Add_CellValueChanged($change)
-                $box.Controls.Add($grid)
-                $grows += @{ F = @{ Pos = 'Point' }; C = @($grid); Off = @(0); H = 116 }
-                $ry += 116
-
-                $bx = 12
-                $defs = @(
-                    @{ T = 'Add'; W = 66; A = { Add-GridRow } },
-                    @{ T = 'Remove'; W = 70; A = { Remove-GridRow } },
-                    @{ T = 'Clear'; W = 66; A = { Clear-GridRows } },
-                    @{ T = 'Up'; W = 66; A = { Move-GridRow -1 } },
-                    @{ T = 'Down'; W = 66; A = { Move-GridRow 1 } }
-                )
-                foreach ($d in $defs) {
-                    $b = New-Object System.Windows.Forms.Button
-                    $b.Text = $d.T
-                    $b.Location = New-Object System.Drawing.Point($bx, $ry)
-                    $b.Size = New-Object System.Drawing.Size($d.W, 26)
-                    $b.Add_Click($d.A)
-                    $box.Controls.Add($b)
-                    $pointButtons += $b
-                    $bx += $d.W + 4
-                }
-                $grows += @{ F = @{ Pos = 'Point' }; C = $pointButtons; Off = @(0, 0, 0, 0, 0); H = 30 }
-                $ry += 30
-            }
-        }
-        $inputs.Controls.Add($box)
-        $groups += @{ Box = $box; X = $x; Rows = $grows }
-        $colY[$x] += $box.Height + 6
-    }
-    $y = [Math]::Max($colY[12], $colY[374])
-    $inputs.Size = New-Object System.Drawing.Size(766, $y)
-
-    $button = New-Object System.Windows.Forms.Button
+    # --- Primary Start/Stop Button ---
+    $button = New-Object MelPillButton
     $button.Text = 'Start'
-    $button.FlatStyle = 'Flat'
-    $button.FlatAppearance.BorderSize = 0
-    $button.ForeColor = [System.Drawing.Color]::White
-    $button.Location = New-Object System.Drawing.Point(12, ($y + 4))
-    $button.Size = New-Object System.Drawing.Size(742, 32)
+    $btnFont = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+    $button.Font = $btnFont
+    $button.CornerRadius = 8
+    $button.HasBorder = $false
+    $button.Location = New-Object System.Drawing.Point(14, 332)
+    $button.Size = New-Object System.Drawing.Size(432, 38)
     $button.Add_Click({ Toggle-Run })
     $form.Controls.Add($button)
 
-    $strip = New-Object System.Windows.Forms.StatusStrip
-    $strip.SizingGrip = $false
-    $status = New-Object System.Windows.Forms.ToolStripStatusLabel
-    $status.Spring = $true
-    $status.TextAlign = 'MiddleLeft'
-    [void]$strip.Items.Add($status)
-    $posLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
-    [void]$strip.Items.Add($posLabel)
-    $form.Controls.Add($strip)
+    # --- Custom Status Footer ---
+    $statusBar = New-Object MelStatusBar
+    $statusBar.Location = New-Object System.Drawing.Point(0, 380)
+    $statusBar.Size = New-Object System.Drawing.Size(460, 28)
+    $form.Controls.Add($statusBar)
 
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 250
-    $timer.Add_Tick({ Update-Status })
+    if ($script:Engine) { $statusBar.AttachRunTimer($timer, $script:Engine, [Action]{ Update-Status }) }
     $posTimer = New-Object System.Windows.Forms.Timer
     $posTimer.Interval = 100
-    $posTimer.Add_Tick({
-        $p = [System.Windows.Forms.Cursor]::Position
-        $t = 'Cursor {0}, {1}' -f $p.X, $p.Y
-        if ($script:Ui.Pos.Text -ne $t) { $script:Ui.Pos.Text = $t }
-    })
+    $statusBar.AttachPosTimer($posTimer)
 
-    $form.ClientSize = New-Object System.Drawing.Size(766, ($y + 4 + 32 + 8 + 22))
+    $form.ClientSize = New-Object System.Drawing.Size(460, 408)
     $form.ResumeLayout($false)
 
     $script:Ui = @{
-        Form = $form; Inputs = $inputs; Fields = $fields; Button = $button; Status = $status; Timer = $timer; Grid = $grid; PointButtons = $pointButtons
-        Profile = $profileBox; Rename = $barButtons['Rename']; Delete = $barButtons['Delete']; Keys = $keyBoxes; Dark = $darkBox; Top = $topBox
-        Groups = $groups; Rate = $rate; Errors = $errors; Pos = $posLabel; PosTimer = $posTimer
+        Form = $form; Inputs = $inputs; Fields = $fields; Button = $button; StatusBar = $statusBar; Timer = $timer; Grid = $null
+        Profile = $profileBox; ProfileMenu = $profileMenu; Rename = $miRename; Delete = $miDelete
+        Keys = $keyBoxes; Top = $topBtn; Tips = $tips; Rate = $rate; PosTimer = $posTimer
+        ClickCard = $clickCard; TargetCard = $targetCard; MoreBtn = $moreBtn; MoreCard = $moreCard
+        DelayLabel = $delayLabel; RangeLabel = $rangeLabel; RangeDash = $rangeDash
+        CursorHint = $cursorHint; RecordHint = $recordHint; PointControls = $pointControls; MorePointControls = $morePointControls
+        StartKeyLabel = $startKeyLabel; RecordKeyLabel = $recordKeyLabel
+        FormFont = $formFont; ButtonFont = $btnFont
     }
     $script:Running = $false
     $script:Loading = $false
     $script:InDialog = $false
+    $script:MoreOpen = $false
+    $script:PendingPoints = $null
     $script:Shown = @{}
     $script:LayoutSig = $null
+    $script:RunBtnSig = $null
     $script:Hotkeys = $null
     $script:HotkeyNote = ''
     $script:Notice = ''
@@ -2392,17 +4140,10 @@ function New-MelForm {
     $script:ActiveProfile = $script:Store.LastProfile
     Update-ProfileBar
     $script:Notice = $script:Store.Notice
-    if (-not $script:Store.DarkModeSet) { $script:Store.DarkMode = Get-MelSystemDark }
-    $script:Theme = Get-MelTheme $script:Store.DarkMode
-    if ($script:Store.DarkMode) {
-        $script:Loading = $true
-        $darkBox.Checked = $true
-        $script:Loading = $false
-        Set-MelTheme $form
-        $status.ForeColor = $script:Theme.Fore
-        $posLabel.ForeColor = $script:Theme.Fore
+    if ($script:Store.AlwaysOnTop) {
+        $form.TopMost = $true
+        Set-TogglePillStyle $topBtn $true
     }
-    if ($script:Store.AlwaysOnTop) { $topBox.Checked = $true }
     Write-FormSettings $script:Store.Profiles[$script:ActiveProfile]
 
     $form.Add_Shown({
@@ -2417,17 +4158,35 @@ function New-MelForm {
         $script:KeyFailed['StartStopKey'] = -not $hk.Bind([MelHotkeyWindow]::StartStopId, $script:Current.StartStopKey)
         $script:KeyFailed['RecordKey'] = -not $hk.Bind([MelHotkeyWindow]::RecordId, $script:Current.RecordKey)
         Update-HotkeyNote
-        Update-Validation
-        if ($script:Store.DarkMode) { [MelDark]::SetTitleBar($script:Ui.Form.Handle, $true) }
+        if ($script:HotkeyNote) {
+            $script:MoreOpen = $true
+            Update-Validation
+        }
+        [MelDark]::SetTitleBar($script:Ui.Form.Handle, $true)
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        [GC]::Collect()
+        [MelNative]::TrimWorkingSet()
     })
     $form.Add_Resize({ Update-PosTimer })
     $form.Add_FormClosing({
         $script:Ui.Timer.Stop()
         $script:Ui.PosTimer.Stop()
-        $script:Engine.Stop()
-        [void]$script:Engine.Join(200)
+        if ($script:Engine) {
+            $script:Engine.Stop()
+            [void]$script:Engine.Join(200)
+        }
         Save-OnClose
         if ($script:Hotkeys) { $script:Hotkeys.ReleaseAll(); $script:Hotkeys = $null }
+    })
+    $form.Add_Disposed({
+        if ($script:AppIcon) { $script:AppIcon.Dispose(); $script:AppIcon = $null }
+        if ($script:Ui) {
+            foreach ($k in 'Timer', 'PosTimer', 'Tips', 'ProfileMenu', 'FormFont', 'ButtonFont') {
+                if ($script:Ui[$k]) { $script:Ui[$k].Dispose(); $script:Ui[$k] = $null }
+            }
+        }
+        [MelPalette]::Dispose()
     })
     $form
 }
@@ -2435,8 +4194,12 @@ function New-MelForm {
 function Add-MelUiType {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     if ('MelHotkeyWindow' -as [type]) { return }
-    $refs = @('System.Windows.Forms')
-    if ($PSVersionTable.PSEdition -eq 'Core') { $refs += 'System.Windows.Forms.Primitives', 'System.Runtime', 'System.Threading', 'System.Threading.Thread', 'System.Collections', 'System.Runtime.InteropServices' }
+    $refs = @('System.Windows.Forms', 'System.Drawing')
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $refs += 'System.Windows.Forms.Primitives', 'System.Drawing.Common', 'System.Drawing.Primitives',
+            'System.ComponentModel.Primitives', 'System.Runtime', 'System.Threading', 'System.Threading.Thread',
+            'System.Collections', 'System.Runtime.InteropServices'
+    }
     if ('MelNative' -as [type]) {
         $usings = "using System;`nusing System.Diagnostics;`nusing System.Threading;`nusing System.Runtime.InteropServices;`nusing System.Collections.Generic;`n"
         Add-Type -TypeDefinition ($usings + $script:MelUiSource) -ReferencedAssemblies $refs
@@ -2449,7 +4212,14 @@ try {
     if ($CreateShortcut) { New-MelShortcut; exit 0 }
 
     if ($SelfTest -or $DryRun) {
-        if (-not ('MelNative' -as [type])) { Add-Type -TypeDefinition $script:MelCoreSource }
+        if (-not ('MelNative' -as [type])) {
+            Add-Type -TypeDefinition ($script:MelCoreSource + "`n" + $script:MelTestSource)
+        } elseif (-not ('MelFakeInput' -as [type])) {
+            $loc = [MelNative].Assembly.Location
+            if (-not $loc) { throw 'Run -SelfTest or -DryRun in a new PowerShell session.' }
+            $usings = "using System;`nusing System.Diagnostics;`nusing System.Threading;`nusing System.Collections.Generic;`n"
+            Add-Type -TypeDefinition ($usings + $script:MelTestSource) -ReferencedAssemblies @($loc)
+        }
     }
 
     if ($SelfTest) {
@@ -2465,12 +4235,21 @@ try {
         exit 0
     } else {
         $created = $false
-        $script:Mutex = [System.Threading.Mutex]::new($true, 'Local\MelAutoClicker', [ref]$created)
-        if (-not $created) {
+        $alreadyRunning = $false
+        try {
+            $script:Mutex = [System.Threading.Mutex]::new($true, 'Local\MelAutoClicker', [ref]$created)
+            $alreadyRunning = -not $created
+        } catch [System.UnauthorizedAccessException] {
+            $alreadyRunning = $true
+        }
+        if ($alreadyRunning) {
             Show-MelBox 'MelAutoClicker is already running.' 'Information'
             exit 0
         }
         Add-MelUiType
+        $script:MelCoreSource = $null
+        $script:MelUiSource = $null
+        $script:MelTestSource = $null
         [MelNative]::SetDpiAware()
         [System.Windows.Forms.Application]::EnableVisualStyles()
         [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::ThrowException)
