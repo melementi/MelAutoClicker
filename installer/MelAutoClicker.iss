@@ -1,5 +1,5 @@
 #define AppName "MelAutoClicker"
-#define AppVer "1.1.0"
+#define AppVer "1.2.0"
 #define ConhostArgs "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File """"{app}\MelAutoClicker.ps1"""""
 
 [Setup]
@@ -16,23 +16,25 @@ ArchitecturesInstallIn64BitMode=x64compatible
 AppMutex=Local\MelAutoClicker
 OutputDir=..\dist
 OutputBaseFilename=MelAutoClicker-Setup-{#AppVer}
+SetupIconFile=..\MelAutoClicker.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#AppName}
-UninstallDisplayIcon={sys}\WindowsPowerShell\v1.0\powershell.exe
+UninstallDisplayIcon={app}\MelAutoClicker.ico
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "..\MelAutoClicker.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\MelAutoClicker.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"
-Name: "{autodesktop}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\MelAutoClicker.ico"
+Name: "{autodesktop}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\MelAutoClicker.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
