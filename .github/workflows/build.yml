@@ -64,7 +64,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $exe $sum --clobber
           } else {
-            $hash = (Get-Content $sum).Split(' ')[0]
+            $hash = (Get-Content -LiteralPath $sum -Raw).Trim().Split(' ')[0]
             gh release create $tag $exe $sum --title "MelAutoClicker $($tag -replace '^v', '')" --generate-notes --notes "SHA256 of the Setup program: ``$hash``"
           }
           if ($LASTEXITCODE -ne 0) { exit 1 }
