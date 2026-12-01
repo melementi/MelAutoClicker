@@ -1,5 +1,5 @@
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\MelAutoClicker'),
+    [string]$InstallDir = (Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }) 'Programs\MelAutoClicker'),
     [string]$ShortcutDir = [Environment]::GetFolderPath('Programs'),
     [switch]$RemoveProfiles,
     [switch]$KeepProfiles
@@ -22,7 +22,12 @@ function Test-MelRunning {
 function Remove-MelLink([string]$Dir, [string]$AppDir) {
     $p = Join-Path $Dir 'MelAutoClicker.lnk'
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
-    $lnkArgs = (New-Object -ComObject WScript.Shell).CreateShortcut($p).Arguments
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $lnkArgs = [string]$shell.CreateShortcut($p).Arguments
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
     $quoted = '"' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
     if ($lnkArgs.IndexOf($quoted, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
         Write-Host "Skipped $p (points to another install)"
@@ -49,7 +54,7 @@ try {
     if ($installExists -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'MelAutoClicker.ps1') -PathType Leaf)) {
         throw "$InstallDir does not contain MelAutoClicker.ps1. Nothing was removed."
     }
-    if ($installExists -and (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe'))) {
+    if ($installExists -and (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe') -PathType Leaf)) {
         throw "$InstallDir was installed by the Setup program. Uninstall it from Settings > Apps > Installed apps. Nothing was removed."
     }
 
@@ -76,7 +81,8 @@ try {
         Write-Host "$InstallDir not found, skipped."
     }
 
-    $profiles = Join-Path $env:APPDATA 'MelAutoClicker'
+    $appData = if ($env:APPDATA) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+    $profiles = Join-Path $appData 'MelAutoClicker'
     if (Test-Path -LiteralPath $profiles) {
         $remove = $false
         if ($RemoveProfiles) { $remove = $true }

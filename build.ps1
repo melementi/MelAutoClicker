@@ -18,12 +18,15 @@ if (-not [IO.File]::ReadAllText((Join-Path $root 'README.md')).Contains($setupNa
     throw "README.md does not mention $setupName. Update the README to version $version."
 }
 
+$tested = $false
 foreach ($shell in 'powershell.exe', 'pwsh.exe') {
     if (-not (Get-Command $shell -ErrorAction SilentlyContinue)) { Write-Host "$shell not found, skipped."; continue }
     Write-Host "Self-test on $shell"
     & $shell -NoProfile -ExecutionPolicy Bypass -File $app -SelfTest
     if ($LASTEXITCODE -ne 0) { throw "Self-test failed on $shell." }
+    $tested = $true
 }
+if (-not $tested) { throw 'Neither powershell.exe nor pwsh.exe was found to run self-tests.' }
 
 $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
 if (-not $iscc) {

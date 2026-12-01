@@ -9,6 +9,7 @@ param(
     param($InstallDirArg, $ShortcutDirArg, $DesktopArg, $VersionArg)
 
     $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
     $repo = 'melementi/MelAutoClicker'
 
     function Test-MelRunning {
@@ -37,7 +38,7 @@ param(
             }
             if ($loc -match '/releases/tag/([^/?#]+)$') { return $Matches[1] }
         } catch { }
-        (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$RepoName/releases/latest").tag_name
+        (Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'MelAutoClicker-Installer' } -Uri "https://api.github.com/repos/$RepoName/releases/latest").tag_name
     }
 
     function Resolve-MelPath([string]$Path) {
@@ -47,21 +48,27 @@ param(
     function New-MelLink([string]$Dir, [string]$AppDir) {
         if (-not (Test-Path -LiteralPath $Dir)) { [void](New-Item -ItemType Directory -Path $Dir -Force) }
         $path = Join-Path $Dir 'MelAutoClicker.lnk'
-        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
-        $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
-        $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
-        $link.WorkingDirectory = $AppDir
-        $ico = Join-Path $AppDir 'MelAutoClicker.ico'
-        $link.IconLocation = if (Test-Path -LiteralPath $ico -PathType Leaf) { $ico + ',0' } else { (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0' }
-        $link.WindowStyle = 7
-        $link.Save()
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $link = $shell.CreateShortcut($path)
+            $link.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
+            $link.Arguments = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' + (Join-Path $AppDir 'MelAutoClicker.ps1') + '"'
+            $link.WorkingDirectory = $AppDir
+            $ico = Join-Path $AppDir 'MelAutoClicker.ico'
+            $link.IconLocation = if (Test-Path -LiteralPath $ico -PathType Leaf) { $ico + ',0' } else { (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') + ',0' }
+            $link.WindowStyle = 7
+            $link.Save()
+        } finally {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        }
         $path
     }
 
     function Install-MelAutoClicker {
         if (Test-MelRunning) { throw 'MelAutoClicker is running. Close it and run the installer again.' }
 
-        $defaultInstall = Join-Path $env:LOCALAPPDATA 'Programs\MelAutoClicker'
+        $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+        $defaultInstall = Join-Path $localAppData 'Programs\MelAutoClicker'
         $defaultShortcut = [Environment]::GetFolderPath('Programs')
         $customInstall = [bool]$InstallDirArg
         $customShortcut = [bool]$ShortcutDirArg
@@ -79,7 +86,7 @@ param(
         }
 
         $localRoot = $null
-        if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MelAutoClicker.ps1'))) { $localRoot = $PSScriptRoot }
+        if (-not $VersionArg -and $PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MelAutoClicker.ps1') -PathType Leaf)) { $localRoot = $PSScriptRoot }
 
         $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('MelAutoClicker-install-' + [guid]::NewGuid().ToString('N'))
         [void](New-Item -ItemType Directory -Path $stage)
@@ -90,7 +97,7 @@ param(
                 Write-Host "Source: local files in $localRoot"
                 foreach ($f in $required + $optional) {
                     $src = Join-Path $localRoot $f
-                    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) }
+                    if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) }
                     elseif ($f -eq 'MelAutoClicker.ps1') { throw "Missing $src" }
                     elseif ($required -contains $f) { Write-Warning "$f not found next to the installer, skipped." }
                 }
@@ -103,6 +110,7 @@ param(
                     } catch {
                         throw "Could not read the latest release: $($_.Exception.Message)"
                     }
+                    if (-not $tag) { throw 'Could not determine the latest release tag.' }
                 }
                 if ($tag -notmatch '^[\w.\-]+$' -or $tag -match '\.\.') { throw "Bad version '$tag'." }
                 $baseUrl = "https://raw.githubusercontent.com/$repo/$tag/"
