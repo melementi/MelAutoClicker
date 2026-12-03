@@ -2947,7 +2947,21 @@ function Invoke-SelfTest {
         Assert-True ($waits -eq 1) "expected 1 wait call, got $waits"
         Assert-True ($w.ElapsedMilliseconds -lt 250) "stop took $($w.ElapsedMilliseconds) ms"
     }
-    Test 'real time: MelNative wait wakes immediately on SignalStop' {
+    Test 'real time: MelNative wait ends on the stop event, not its timeout' {
+        $n = New-Object MelNative
+        $n.BeginRun()
+        try {
+            # Control: an unsignalled wait runs to its timeout.
+            $w = [Diagnostics.Stopwatch]::StartNew(); $n.Wait(200); $w.Stop()
+            Assert-True ($w.ElapsedMilliseconds -ge 150) "unsignalled wait took only $($w.ElapsedMilliseconds) ms"
+            # The stop event is manual-reset, so once SignalStop sets it, a 5 s wait must return at once.
+            # If SignalStop did not set the event, this wait would take the full 5 s and fail.
+            $n.SignalStop()
+            $w = [Diagnostics.Stopwatch]::StartNew(); $n.Wait(5000); $w.Stop()
+            Assert-True ($w.ElapsedMilliseconds -lt 250) "signalled wait took $($w.ElapsedMilliseconds) ms"
+        } finally { $n.EndRun() }
+    }
+    Test 'real time: engine stops a MelNative countdown promptly' {
         $s = New-Fast; $s.StartTimerSec = 10
         $e = New-Object MelEngine (New-Object MelNative)
         $e.Start($s)
