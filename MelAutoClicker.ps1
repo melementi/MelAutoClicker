@@ -2322,11 +2322,12 @@ function Read-MelProfileStore {
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; AlwaysOnTop = $false; ReadOnly = $false }
     $store.Profiles['Default'] = New-Object MelSettings
-    if (-not [IO.File]::Exists($Path)) { return $store }
-
     try {
         $text = [IO.File]::ReadAllText($Path)
     } catch {
+        $ex = $_.Exception
+        if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) { $ex = $ex.InnerException }
+        if ($ex -is [IO.FileNotFoundException] -or $ex -is [IO.DirectoryNotFoundException]) { return $store }
         $store.ReadOnly = $true
         $store.Notice = 'The profiles file could not be read: ' + $_.Exception.Message + ' Defaults were loaded, and profiles will not be saved until the app is restarted.'
         return $store

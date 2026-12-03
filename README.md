@@ -67,6 +67,8 @@ Save different setups as named profiles with the bar at the top of the window. Y
   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\MelAutoClicker\uninstall.ps1"
   ```
 
+  If you installed to a custom folder, run `uninstall.ps1` from that folder instead.
+
 Both ask whether to also delete your saved profiles.
 
 ## Good to know
@@ -78,8 +80,8 @@ Both ask whether to also delete your saved profiles.
 ## For developers
 
 - Run from a clone: double-click `MelAutoClicker.cmd`.
-- `MelAutoClicker.ps1 -SelfTest` runs the built-in tests.
-- `build.ps1` builds the Setup program into `dist\` (needs Inno Setup 6).
+- `.\MelAutoClicker.ps1 -SelfTest` runs the built-in tests.
+- `.\build.ps1` builds the Setup program into `dist\` (needs Inno Setup 6).
 - To release: set the version in `installer\MelAutoClicker.iss` and in this README, then push a `vX.Y.Z` tag. GitHub Actions builds and publishes the release.
 
 ## License
