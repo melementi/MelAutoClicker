@@ -2950,7 +2950,14 @@ function Invoke-SelfTest {
     Test 'real time: MelNative wait wakes immediately on SignalStop' {
         $s = New-Fast; $s.StartTimerSec = 10
         $e = New-Object MelEngine (New-Object MelNative)
-        $e.Start($s); Start-Sleep -Milliseconds 100
+        $e.Start($s)
+        # Stop just after a one-second countdown step begins, so an unsignalled wait
+        # still has about 900 ms left and cannot pass the 250 ms limit by expiring.
+        $sync = [Diagnostics.Stopwatch]::StartNew()
+        while ($e.CountdownRemainingSec -eq 10 -and $sync.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 5 }
+        if ($e.CountdownRemainingSec -ne 9) { $e.Stop(); [void]$e.Join(1000) }
+        Assert-True ($e.CountdownRemainingSec -eq 9) "countdown did not step: $($e.CountdownRemainingSec)"
+        Start-Sleep -Milliseconds 50
         $w = [Diagnostics.Stopwatch]::StartNew()
         $e.Stop(); $done = $e.Join(1000)
         $w.Stop()
