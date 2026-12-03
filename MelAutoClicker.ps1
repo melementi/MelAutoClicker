@@ -2314,18 +2314,26 @@ function Test-MelProfileName($name) {
 }
 
 function Find-MelProfileKey($store, $name) {
-    foreach ($k in $store.Profiles.Keys) { if ($k -ieq $name) { return $k } }
+    foreach ($k in $store.Profiles.get_Keys()) { if ($k -ieq $name) { return $k } }
 }
 
 function Read-MelProfileStore {
     param([string]$Path)
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; AlwaysOnTop = $false }
+    $store = @{ Profiles = [ordered]@{}; LastProfile = 'Default'; Notice = ''; AlwaysOnTop = $false; ReadOnly = $false }
     $store.Profiles['Default'] = New-Object MelSettings
     if (-not [IO.File]::Exists($Path)) { return $store }
 
     try {
-        $root = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))
+        $text = [IO.File]::ReadAllText($Path)
+    } catch {
+        $store.ReadOnly = $true
+        $store.Notice = 'The profiles file could not be read: ' + $_.Exception.Message + ' Defaults were loaded, and profiles will not be saved until the app is restarted.'
+        return $store
+    }
+
+    try {
+        $root = ConvertFrom-Json -InputObject $text
         if ($root -isnot [pscustomobject]) { throw 'root is not an object' }
         $ver = ConvertTo-MelInt (Get-MelProp $root 'version').Value
         if ($ver -ne 1) { throw 'unsupported version' }
@@ -2339,14 +2347,14 @@ function Read-MelProfileStore {
                 if (Test-MelProfileName $name) { continue }
                 if ($name -ieq 'Default') { $name = 'Default' }
                 $dup = $false
-                foreach ($k in $profiles.Keys) { if ($k -ieq $name) { $dup = $true; break } }
+                foreach ($k in $profiles.get_Keys()) { if ($k -ieq $name) { $dup = $true; break } }
                 if ($dup) { continue }
                 $profiles[$name] = ConvertFrom-MelProfileJson $prop.Value
             }
         }
         if (-not $profiles.Contains('Default')) {
             $withDefault = [ordered]@{ Default = (New-Object MelSettings) }
-            foreach ($k in $profiles.Keys) { $withDefault[$k] = $profiles[$k] }
+            foreach ($k in $profiles.get_Keys()) { $withDefault[$k] = $profiles[$k] }
             $profiles = $withDefault
         }
         $store.Profiles = $profiles
@@ -2361,10 +2369,12 @@ function Read-MelProfileStore {
         $store.Profiles = [ordered]@{ Default = (New-Object MelSettings) }
         $store.LastProfile = 'Default'
         $bad = "$Path.bad"
+        $stamp = [DateTime]::Now.ToString('yyyyMMddHHmmss')
+        $n = 0
+        while ([IO.File]::Exists($bad)) { $n++; $bad = "$Path.$stamp" + $(if ($n -gt 1) { "-$n" }) + '.bad' }
         try {
-            if ([IO.File]::Exists($bad)) { [IO.File]::Delete($bad) }
             [IO.File]::Move($Path, $bad)
-            $store.Notice = 'The profiles file was invalid. It was renamed to profiles.json.bad and defaults were loaded.'
+            $store.Notice = 'The profiles file was invalid. It was renamed to ' + [IO.Path]::GetFileName($bad) + ' and defaults were loaded.'
         } catch {
             $store.Notice = 'The profiles file was invalid and could not be renamed. Defaults were loaded.'
         }
@@ -2375,8 +2385,9 @@ function Read-MelProfileStore {
 function Write-MelProfileStore {
     param([string]$Path, $Store)
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($Store.ReadOnly) { throw 'the profiles file could not be read when the app started, so it was not overwritten.' }
     $profiles = [ordered]@{}
-    foreach ($k in $Store.Profiles.Keys) { $profiles[$k] = ConvertTo-MelProfileJson $Store.Profiles[$k] }
+    foreach ($k in $Store.Profiles.get_Keys()) { $profiles[$k] = ConvertTo-MelProfileJson $Store.Profiles[$k] }
     $root = [ordered]@{ version = 1; lastProfile = $Store.LastProfile; alwaysOnTop = [bool]$Store.AlwaysOnTop; profiles = $profiles }
     $json = ConvertTo-Json -InputObject $root -Depth 6
 
@@ -2413,7 +2424,7 @@ function Rename-MelProfile {
     $other = Find-MelProfileKey $Store $n
     if ($other -and $other -ine $oldKey) { return "A profile named '$n' already exists." }
     $renamed = [ordered]@{}
-    foreach ($k in $Store.Profiles.Keys) {
+    foreach ($k in $Store.Profiles.get_Keys()) {
         if ($k -ceq $oldKey) { $renamed[$n] = $Store.Profiles[$k] } else { $renamed[$k] = $Store.Profiles[$k] }
     }
     $Store.Profiles = $renamed
@@ -2777,6 +2788,22 @@ function Invoke-SelfTest {
         $p = Join-Path (New-TempDir) 'profiles.json'; Set-Content $p '{"version":99,"profiles":{}}'
         Assert-True ((Read-MelProfileStore -Path $p).Notice -and (Test-Path "$p.bad")) 'renamed'
     }
+    Test 'an older .bad file is kept when another corrupt file is renamed' {
+        $p = Join-Path (New-TempDir) 'profiles.json'; Set-Content "$p.bad" 'old'; Set-Content $p '{ not json'
+        $r = Read-MelProfileStore -Path $p
+        $bads = @(Get-ChildItem -LiteralPath (Split-Path $p) -Filter 'profiles.json.*bad')
+        Assert-True ($r.Notice -and -not (Test-Path $p) -and $bads.Count -eq 2) 'renamed to a new name'
+        Assert-True ((Get-Content -LiteralPath "$p.bad") -eq 'old') 'older .bad kept'
+    }
+    Test 'unreadable file is kept and not overwritten' {
+        $p = Join-Path (New-TempDir) 'profiles.json'; Set-Content $p '{"version":1,"profiles":{"A":{}}}'
+        $fs = [IO.File]::Open($p, 'Open', 'Read', 'None')
+        try { $r = Read-MelProfileStore -Path $p } finally { $fs.Dispose() }
+        Assert-True ($r.Notice -and $r.ReadOnly -and (Test-Path $p) -and -not (Test-Path "$p.bad")) 'kept, notice'
+        $threw = $false
+        try { Write-MelProfileStore -Path $p -Store $r } catch { $threw = $true }
+        Assert-True ($threw -and (Read-MelProfileStore -Path $p).Profiles.Contains('A')) 'not overwritten'
+    }
     Test 'unknown, missing, and invalid fields' {
         $p = Join-Path (New-TempDir) 'profiles.json'
         Set-Content $p '{"version":1,"lastProfile":"Gone","profiles":{"A":{"delayMs":"abc","holdMs":999,"button":1,"mystery":true}}}'
@@ -2810,6 +2837,17 @@ function Invoke-SelfTest {
         Assert-True ((Rename-MelProfile -Store $st -Old 'Default' -New 'X')) 'Default rename refused'
         Assert-True ((Remove-MelProfile -Store $st -Name 'Default')) 'Default delete refused'
         Assert-True ($null -eq (Remove-MelProfile -Store $st -Name 'Job') -and -not $st.Profiles.Contains('Job')) 'delete'
+    }
+    Test 'a profile named Keys does not break the store' {
+        $p = Join-Path (New-TempDir) 'profiles.json'; $st = Read-MelProfileStore -Path $p
+        $s = New-Object MelSettings; $s.DelayMs = 222
+        Assert-True ($null -eq (Add-MelProfile -Store $st -Name 'Keys' -Settings $s)) 'added'
+        Assert-True ((Find-MelProfileKey $st 'keys') -ceq 'Keys') 'found'
+        $st.LastProfile = 'Keys'; Write-MelProfileStore -Path $p -Store $st
+        $r = Read-MelProfileStore -Path $p
+        Assert-True (-not $r.Notice -and $r.LastProfile -ceq 'Keys' -and $r.Profiles['Keys'].DelayMs -eq 222) 'round-trip'
+        Assert-True ((@($r.Profiles.get_Keys()) -join ',') -ceq 'Default,Keys') 'names'
+        Assert-True ($null -eq (Rename-MelProfile -Store $r -Old 'Keys' -New 'Values') -and $r.Profiles.Contains('Values')) 'rename'
     }
     Test 'rate text' {
         $s = New-Valid; Assert-True ((Format-Rate $s) -eq 'Rate: 10 clicks/s') (Format-Rate $s)
@@ -3732,7 +3770,7 @@ function Update-ProfileBar {
     $was = $script:Loading
     $script:Loading = $true
     $combo.Items.Clear()
-    foreach ($k in $script:Store.Profiles.Keys) { [void]$combo.Items.Add($k) }
+    foreach ($k in $script:Store.Profiles.get_Keys()) { [void]$combo.Items.Add($k) }
     $combo.SelectedIndex = $combo.FindStringExact($script:ActiveProfile)
     $combo.Invalidate()
     $script:Loading = $was

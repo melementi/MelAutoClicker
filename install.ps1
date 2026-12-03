@@ -123,6 +123,31 @@ param(
                         throw "Download of $f failed: $($_.Exception.Message)"
                     }
                 }
+
+                $sumsDir = Join-Path $stage 'sums'
+                [void](New-Item -ItemType Directory -Path $sumsDir)
+                $sumsFile = Join-Path $sumsDir 'SHA256SUMS.txt'
+                $sumsUrl = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt"
+                $haveSums = $true
+                try {
+                    Invoke-WebRequest -UseBasicParsing -Uri $sumsUrl -OutFile $sumsFile
+                } catch {
+                    if ([int]$_.Exception.Response.StatusCode -ne 404) { throw "Download of SHA256SUMS.txt failed: $($_.Exception.Message)" }
+                    $haveSums = $false
+                    Write-Warning "Release $tag has no SHA256SUMS.txt, so the downloaded files were not verified."
+                }
+                if ($haveSums) {
+                    $sums = @{}
+                    foreach ($line in [IO.File]::ReadAllLines($sumsFile)) {
+                        if ($line -match '^([0-9a-fA-F]{64}) [ *](.+)$') { $sums[$Matches[2].Trim()] = $Matches[1] }
+                    }
+                    foreach ($item in Get-ChildItem -LiteralPath $stage -File) {
+                        if (-not $sums.ContainsKey($item.Name)) { throw "$($item.Name) is not listed in SHA256SUMS.txt of release $tag. Nothing was installed." }
+                        $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+                        if ($hash -ne $sums[$item.Name]) { throw "$($item.Name) does not match SHA256SUMS.txt of release $tag. Nothing was installed." }
+                    }
+                    Write-Host "Verified the downloaded files against $sumsUrl"
+                }
             }
 
             if (-not (Test-Path -LiteralPath $installDir)) { [void](New-Item -ItemType Directory -Path $installDir -Force) }

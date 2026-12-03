@@ -1,5 +1,5 @@
 #define AppName "MelAutoClicker"
-#define AppVer "1.2.0"
+#define AppVer "1.2.1"
 #define ConhostArgs "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File """"{app}\MelAutoClicker.ps1"""""
 
 [Setup]
@@ -31,6 +31,14 @@ Source: "..\MelAutoClicker.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\MelAutoClicker.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+
+[InstallDelete]
+; Left over from a script install (install.ps1); it refuses to run on a Setup install.
+Type: files; Name: "{app}\uninstall.ps1"
+
+[UninstallDelete]
+; Desktop shortcut made by install.ps1 -Desktop when the desktop task was not selected.
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\MelAutoClicker.ico"
