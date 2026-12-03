@@ -62,10 +62,13 @@ try {
     Remove-MelLink ([Environment]::GetFolderPath('Desktop')) $InstallDir
 
     if ($installExists) {
-        $here = (Get-Location).ProviderPath.TrimEnd('\')
         $root = $InstallDir.TrimEnd('\')
-        if ($here.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or $here.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        $isInside = { param($p) $p = $p.TrimEnd('\'); $p.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) }
+        if (& $isInside (Get-Location).ProviderPath) {
             Set-Location ([System.IO.Path]::GetTempPath())
+        }
+        if (& $isInside ([Environment]::CurrentDirectory)) {
+            [Environment]::CurrentDirectory = [System.IO.Path]::GetTempPath()
         }
         foreach ($name in 'MelAutoClicker.ps1', 'MelAutoClicker.ico', 'README.md', 'uninstall.ps1', 'LICENSE') {
             $f = Join-Path $InstallDir $name

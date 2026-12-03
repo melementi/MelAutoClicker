@@ -1,5 +1,5 @@
 #define AppName "MelAutoClicker"
-#define AppVer "1.2.0"
+#define AppVer "1.2.1"
 #define ConhostArgs "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File """"{app}\MelAutoClicker.ps1"""""
 
 [Setup]
@@ -32,6 +32,10 @@ Source: "..\MelAutoClicker.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
+[InstallDelete]
+; Left over from a script install (install.ps1); it refuses to run on a Setup install.
+Type: files; Name: "{app}\uninstall.ps1"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\MelAutoClicker.ico"
 Name: "{autodesktop}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\MelAutoClicker.ico"; Tasks: desktopicon
@@ -40,10 +44,30 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{sys}\conhost.exe"; Parameters: "{#
 Filename: "{sys}\conhost.exe"; Parameters: "{#ConhostArgs}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+{ A desktop shortcut made by install.ps1 -Desktop for this folder. Only delete it when it starts this install. }
+procedure DeleteScriptDesktopLink;
+var
+  Link, Target: String;
+  Shell, Shortcut: Variant;
+begin
+  Link := ExpandConstant('{autodesktop}\{#AppName}.lnk');
+  if not FileExists(Link) then exit;
+  Target := '"' + ExpandConstant('{app}') + '\MelAutoClicker.ps1"';
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(Link);
+    if Pos(Lowercase(Target), Lowercase(String(Shortcut.Arguments))) > 0 then
+      DeleteFile(Link);
+  except
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Profiles: String;
 begin
+  if CurUninstallStep = usPostUninstall then
+    DeleteScriptDesktopLink;
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     Profiles := ExpandConstant('{userappdata}\MelAutoClicker');
