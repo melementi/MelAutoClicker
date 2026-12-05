@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Self-test and build
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            ./build.ps1 -ExpectedVersion ($env:GITHUB_REF_NAME -replace '^v', '')
+          } else {
+            ./build.ps1
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: dist/MelAutoClicker-Setup-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      # Keep LF line endings so the hashes match the files install.ps1 downloads from raw.githubusercontent.com.
+      - name: Disable line ending conversion
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup
+          path: dist
+
+      - name: Hash the script install files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = foreach ($f in 'MelAutoClicker.ps1', 'README.md', 'uninstall.ps1', 'MelAutoClicker.ico', 'LICENSE') {
+            if (Test-Path -LiteralPath $f -PathType Leaf) { "$((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant())  $f" }
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD.Path 'dist/SHA256SUMS.txt'), ($lines -join "`n") + "`n")
+          Get-Content -LiteralPath dist/SHA256SUMS.txt
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $exe = (Get-Item dist/MelAutoClicker-Setup-*.exe).FullName
+          $sum = "$exe.sha256"
+          $sums = (Get-Item dist/SHA256SUMS.txt).FullName
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe $sum $sums --clobber
+          } else {
+            $hash = (Get-Content -LiteralPath $sum -Raw).Trim().Split(' ')[0]
+            gh release create $tag $exe $sum $sums --title "MelAutoClicker $($tag -replace '^v', '')" --generate-notes --notes "SHA256 of the Setup program: ``$hash``"
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
